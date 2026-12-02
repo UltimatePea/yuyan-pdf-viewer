@@ -11,6 +11,7 @@ node 测试/重编译.cjs
 node 测试/跳点.cjs
 node 测试/历史.cjs
 node 测试/存版.cjs
+node 测试/停用.cjs
 node 测试/多窗.cjs
 node 测试/搜索.cjs
 node 测试/差异.cjs

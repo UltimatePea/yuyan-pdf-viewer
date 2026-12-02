@@ -38,9 +38,9 @@ function* first(){
  check(stems&&stems.length===3&&stored().length===10&&list.every(v=>v.stored),'every new version is stored when it is recorded');
  check(list[0].time<list[1].time&&list[1].time<list[2].time&&stems.every((s,i)=>s===String(Math.round(list[i].time)).padStart(14,'0')+'-'+list[i].digest),'file names sort in the order of the versions');
  const m=menu();
- check(json(m.slice(0,8).map(i=>i.title))===json(['Previous Version','Next Version','Latest Version','-','Remove This Version','Remove Version','Remove Earlier Versions…','-']),'the Versions menu offers three ways to remove versions');
- check(m.slice(4,7).every(i=>i.enabled&&i.key==='')&&m[5].items.length===3&&m[5].items[0].title.endsWith('(Latest)')&&m[5].items[0].on,'they are enabled with several versions, have no shortcuts, and the submenu lists every version');
- check(m.length===13&&m[11].title==='-'&&m[12].title.startsWith('Stored on disk: 3 of 3 · ')&&!m[12].enabled,'the menu ends with what is stored on disk');
+ check(json(m.slice(0,11).map(i=>i.title))===json(['Previous Version','Next Version','Latest Version','-','Disable This Version','Disable Version','-','Remove This Version','Remove Version','Remove Earlier Versions…','-']),'the Versions menu offers three ways to remove versions, after the two ways to disable them');
+ check(m.slice(7,10).every(i=>i.enabled&&i.key==='')&&m[8].items.length===3&&m[8].items[0].title.endsWith('(Latest)')&&m[8].items[0].on,'they are enabled with several versions, have no shortcuts, and the submenu lists every version');
+ check(m.length===16&&m[14].title==='-'&&m[15].title.startsWith('Stored on disk: 3 of 3 · ')&&!m[15].enabled,'the menu ends with what is stored on disk');
  check(words(diff().added)==='steady wanted','the latest version is compared with the unwanted edit before it');
  fs.writeFileSync(notes,json({times:times(),digests:digests()}));api('close');
  for(const next of [2,3,4,5]){

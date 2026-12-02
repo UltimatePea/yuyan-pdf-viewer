@@ -44,7 +44,7 @@ static BOOL Background(void) {return [NSProcessInfo.processInfo.environment[@"YY
 // 缺失、损坏、格式号不符或系统版本不同（PDFKit 的取文结果可能随系统变化）时，从 PDF 重新提取并重写。
 // 取行或取词的结果有变时须将 StoreFormat 加一。后台测试模式下只有设置了 YY_VERSIONS_DIRECTORY 才启用，绝不触碰用户的版本库。
 static const NSInteger StoreFormat=3;
-static NSArray<NSString *> *StoreParts(void) {return @[@"pdf",@"words",@"lines"];}
+static NSArray<NSString *> *StoreParts(void) {return @[@"pdf",@"words",@"lines",@"disabled"];}
 static NSString *StoreBase(void) {
     NSString *base=NSProcessInfo.processInfo.environment[@"YY_VERSIONS_DIRECTORY"];
     if(base.length)return base.stringByStandardizingPath;
@@ -512,8 +512,9 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     return date?[format stringFromDate:date]:@"—";
 }
 - (NSString *)updatedStatus {
-    NSString *prefix=self.versionIndex<(NSInteger)self.history.count-1?[NSString stringWithFormat:@"Viewing version %ld/%lu · ",(long)self.versionIndex+1,self.history.count]:@"";
-    NSString *version=prefix.length?@"":[NSString stringWithFormat:@" · Version %ld/%lu",(long)self.versionIndex+1,self.history.count];
+    NSString *off=self.versionIndex>=0&&self.versionIndex<(NSInteger)self.history.count&&self.history[self.versionIndex][@"disabled"]?@" (disabled)":@"";
+    NSString *prefix=self.versionIndex<(NSInteger)self.history.count-1?[NSString stringWithFormat:@"Viewing version %ld/%lu%@ · ",(long)self.versionIndex+1,self.history.count,off]:@"";
+    NSString *version=prefix.length?@"":[NSString stringWithFormat:@" · Version %ld/%lu%@",(long)self.versionIndex+1,self.history.count,off];
     NSString *changes=[NSString stringWithFormat:@"%@%@",self.addedWords?[NSString stringWithFormat:@" +%lu",self.addedWords]:@"",self.deletedWords?[NSString stringWithFormat:@" −%lu",self.deletedWords]:@""];
     if(changes.length)changes=[@" ·" stringByAppendingString:changes];
     if(self.changeIndex>=0&&self.changeIndex<(NSInteger)self.changeSets.count)changes=[changes stringByAppendingFormat:@" · Change %ld/%lu",(long)self.changeIndex+1,self.changeSets.count];
@@ -545,8 +546,10 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
 }
 // 文言：邻版文同者越之，较于文异之最近者。汉语：重编译而一词未改的版本（只有行号、分页或 PDF 元数据不同）不作为比较对象，
 // 否则一次没有改动的构建会让上一处修改的提示消失。step 为 -1 时找此前最近的有词改动的版本，为 1 时找此后最近的。
+// 停用的版本同样越过：它留在历史里，可以查看，只是不作为别的版本的比较对象。
 - (NSDictionary *)changeAt:(NSInteger)index step:(NSInteger)step {
     for(NSInteger other=index+step;other>=0&&other<(NSInteger)self.history.count;other+=step){
+        if(self.history[other][@"disabled"])continue;
         NSDictionary *diff=step<0?[self diffFrom:self.history[other] to:self.history[index]]:[self diffFrom:self.history[index] to:self.history[other]];
         if(!diff)return nil;
         if([diff[@"added"] unsignedIntegerValue]||[diff[@"deleted"] unsignedIntegerValue])return diff;
@@ -567,6 +570,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     if(shown&&(DiffHints||self.comparing)){
         @try{
             for(NSInteger other=index-1;other>=0&&before<0;other--){
+                if(self.history[other][@"disabled"])continue;
                 NSDictionary *diff=[self diffFrom:self.history[other] to:self.history[index]];if(!diff)break;
                 if([diff[@"added"] unsignedIntegerValue]||[diff[@"deleted"] unsignedIntegerValue]){before=other;since=diff;}
             }
@@ -912,6 +916,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
         NSTextCheckingResult *match=[name firstMatchInString:file options:0 range:NSMakeRange(0,file.length)];if(!match)continue;
         unsigned long long bytes=[[NSFileManager.defaultManager attributesOfItemAtPath:[folder stringByAppendingPathComponent:file] error:nil] fileSize];if(!bytes)continue;
         NSMutableDictionary *snapshot=[@{@"digest":[file substringWithRange:[match rangeAtIndex:2]],@"time":[NSDate dateWithTimeIntervalSince1970:[[file substringWithRange:[match rangeAtIndex:1]] longLongValue]/1000.0],@"bytes":@(bytes),@"stem":[folder stringByAppendingPathComponent:file.stringByDeletingPathExtension]} mutableCopy];
+        if([NSFileManager.defaultManager fileExistsAtPath:[snapshot[@"stem"] stringByAppendingPathExtension:@"disabled"]])snapshot[@"disabled"]=@YES;
         StoreMeasure(snapshot);[history addObject:snapshot];
     }
     return history;
@@ -1018,6 +1023,17 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     };
     if(Background()){self.pendingAlert=alert;self.pendingAnswer=answer;}else [alert beginSheetModalForWindow:self.window completionHandler:answer];
 }
+// 文言：停其版而不去之，较文则越之；可复启。汉语：停用版本。停用的版本不作为比较对象：它前后的版本直接相比较，
+// 于是不必删除就能略过一次不想要的改动，只看真正的差别。它仍在历史里，可以查看（此时它自己仍与前后启用的版本相比较），也可以重新启用。
+// 选择记在版本库里该版本旁的一个空文件（扩展名 disabled）中，重启后仍在；未能存盘的版本只在本次运行中记住。
+- (void)setVersion:(NSUInteger)index disabled:(BOOL)disabled {
+    if(index>=self.history.count)return;NSMutableDictionary *snapshot=self.history[index];NSString *stem=snapshot[@"stem"];
+    if(disabled)snapshot[@"disabled"]=@YES;else [snapshot removeObjectForKey:@"disabled"];
+    if(stem){NSString *mark=[stem stringByAppendingPathExtension:@"disabled"];if(disabled)[NSData.data writeToFile:mark atomically:YES];else [NSFileManager.defaultManager removeItemAtPath:mark error:nil];}
+    [self rebuildDiff];if(self.pdf.document)self.status.stringValue=[self updatedStatus];[self refreshVersionControls];
+}
+- (void)disableThisVersion:(id)sender {NSInteger index=self.versionIndex;if(index>=0&&index<(NSInteger)self.history.count)[self setVersion:index disabled:!self.history[index][@"disabled"]];}
+- (void)disableVersion:(NSMenuItem *)sender {NSUInteger index=[sender.representedObject unsignedIntegerValue];if(index<self.history.count)[self setVersion:index disabled:!self.history[index][@"disabled"]];}
 - (void)removeThisVersion:(id)sender {if(self.versionIndex>=0)[self askToRemove:[NSIndexSet indexSetWithIndex:self.versionIndex] earlier:NO];}
 - (void)removeVersion:(NSMenuItem *)sender {[self askToRemove:[NSIndexSet indexSetWithIndex:[sender.representedObject unsignedIntegerValue]] earlier:NO];}
 - (void)removeEarlierVersions:(id)sender {if(self.versionIndex>0)[self askToRemove:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,self.versionIndex)] earlier:YES];}
@@ -1034,17 +1050,25 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     SEL actions[]={@selector(previousVersion:),@selector(nextVersion:),@selector(latestVersion:)};
     for(int i=0;i<3;i++){NSMenuItem *item=[self item:titles[i] action:actions[i] key:keys[i] menu:self.versionsMenu];item.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagOption;item.enabled=i==0?previous:next;}
     [self.versionsMenu addItem:NSMenuItem.separatorItem];
+    // 文言：停版二途：停所览者，或择一而停之；已停者有其记，再择则复启。汉语：停用没有快捷键；打勾的是已停用的版本，再选一次即重新启用。
+    NSInteger count=self.history.count;BOOL several=count>1,shown=self.versionIndex>=0&&self.versionIndex<count;
+    NSMenuItem *disableThis=[self item:@"Disable This Version" action:@selector(disableThisVersion:) key:@"" menu:self.versionsMenu];
+    disableThis.enabled=shown;disableThis.state=shown&&self.history[self.versionIndex][@"disabled"]?NSControlStateValueOn:NSControlStateValueOff;
+    NSMenu *disabling=[[NSMenu alloc]initWithTitle:@"Disable Version"];disabling.autoenablesItems=NO;
+    NSMenuItem *disableOne=[self.versionsMenu addItemWithTitle:@"Disable Version" action:nil keyEquivalent:@""];disableOne.submenu=disabling;disableOne.enabled=count>0;
+    [self.versionsMenu addItem:NSMenuItem.separatorItem];
     // 文言：去版三途：去所览者，择一而去，尽去其前。汉语：删除没有快捷键，也不能把最后一个版本删掉。
-    NSInteger count=self.history.count;BOOL several=count>1;
     [self item:@"Remove This Version" action:@selector(removeThisVersion:) key:@"" menu:self.versionsMenu].enabled=several&&self.versionIndex>=0;
     NSMenu *removal=[[NSMenu alloc]initWithTitle:@"Remove Version"];removal.autoenablesItems=NO;
     NSMenuItem *choose=[self.versionsMenu addItemWithTitle:@"Remove Version" action:nil keyEquivalent:@""];choose.submenu=removal;choose.enabled=several;
     [self item:@"Remove Earlier Versions…" action:@selector(removeEarlierVersions:) key:@"" menu:self.versionsMenu].enabled=self.versionIndex>0;
     [self.versionsMenu addItem:NSMenuItem.separatorItem];
     NSUInteger stored=0;unsigned long long disk=0;
-    for(NSInteger i=count-1;i>=0;i--){NSDictionary *snapshot=self.history[i];NSString *title=[NSString stringWithFormat:@"Version %ld — %@%@",(long)i+1,[self dateText:snapshot[@"time"]],i==count-1?@" (Latest)":@""];
+    for(NSInteger i=count-1;i>=0;i--){NSDictionary *snapshot=self.history[i];BOOL off=snapshot[@"disabled"]!=nil;
+        NSString *title=[NSString stringWithFormat:@"Version %ld — %@%@%@",(long)i+1,[self dateText:snapshot[@"time"]],i==count-1?@" (Latest)":@"",off?@" (Disabled)":@""];
         NSMenuItem *item=[self item:title action:@selector(selectVersion:) key:@"" menu:self.versionsMenu];item.representedObject=@(i);item.state=i==self.versionIndex?NSControlStateValueOn:NSControlStateValueOff;
         NSMenuItem *remove=[self item:title action:@selector(removeVersion:) key:@"" menu:removal];remove.representedObject=@(i);remove.state=item.state;
+        NSMenuItem *disable=[self item:title action:@selector(disableVersion:) key:@"" menu:disabling];disable.representedObject=@(i);disable.state=off?NSControlStateValueOn:NSControlStateValueOff;
         if(snapshot[@"stem"]){stored++;disk+=[snapshot[@"disk"] unsignedLongLongValue];}}
     if(count&&StoreBase()){[self.versionsMenu addItem:NSMenuItem.separatorItem];
         [self.versionsMenu addItemWithTitle:[NSString stringWithFormat:@"Stored on disk: %lu of %ld · %@",(unsigned long)stored,(long)count,[NSByteCountFormatter stringFromByteCount:(long long)disk countStyle:NSByteCountFormatterCountStyleFile]] action:nil keyEquivalent:@""].enabled=NO;}
@@ -1284,7 +1308,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     if([op isEqual:@"prepareHistory"]){NSInteger index=self.event[@"historyIndex"]?[self.event[@"historyIndex"] integerValue]:[self.event[@"historyStep"] integerValue]==0?(NSInteger)self.history.count-1:self.versionIndex+[self.event[@"historyStep"] integerValue];return @([self prepareVersion:index]);}
     if([op isEqual:@"history"]){[self.events addObject:@{@"kind":@7,@"historyIndex":a[0]}];return @0;}
     if([op isEqual:@"historyStep"]){[self.events addObject:@{@"kind":@7,@"historyStep":a[0]}];return @0;}
-    if([op isEqual:@"inspectVersions"]){NSMutableArray *list=[NSMutableArray new];for(NSDictionary *s in self.history)[list addObject:@{@"digest":s[@"digest"],@"time":@([s[@"time"] timeIntervalSince1970]*1000),@"bytes":s[@"bytes"],@"pages":@([s[@"doc"] pageCount]),@"stored":@(s[@"stem"]!=nil),@"disk":s[@"disk"]?:@0,@"document":@(s[@"doc"]!=nil),@"words":@(s[@"words"]!=nil),@"lines":@(s[@"lines"]!=nil)}];return list;}
+    if([op isEqual:@"inspectVersions"]){NSMutableArray *list=[NSMutableArray new];for(NSDictionary *s in self.history)[list addObject:@{@"digest":s[@"digest"],@"time":@([s[@"time"] timeIntervalSince1970]*1000),@"bytes":s[@"bytes"],@"pages":@([s[@"doc"] pageCount]),@"stored":@(s[@"stem"]!=nil),@"disk":s[@"disk"]?:@0,@"document":@(s[@"doc"]!=nil),@"words":@(s[@"words"]!=nil),@"lines":@(s[@"lines"]!=nil),@"disabled":@(s[@"disabled"]!=nil)}];return list;}
     if([op isEqual:@"inspectStore"]){NSString *folder=[self storeFolder];NSArray *files=folder?[[NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil] sortedArrayUsingSelector:@selector(compare:)]:nil;
         return @{@"enabled":@(StoreBase()!=nil),@"folder":folder?:@"",@"files":files?:@[]};}
     if([op isEqual:@"removeVersion"]){[self removeVersions:[NSIndexSet indexSetWithIndex:[a[0] unsignedIntegerValue]]];return @0;}

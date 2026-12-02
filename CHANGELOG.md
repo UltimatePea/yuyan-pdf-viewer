@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.14 — 2026-12-02
+
+- Add **Versions → Disable This Version** and **Disable Version**. A disabled version is passed over when versions are compared, so the versions before and after it are compared with each other. Nothing is deleted: the version stays in the history and on disk, can still be viewed, and is enabled again by choosing the same item.
+- Remember the choice. It is stored with the version on disk and is still there after the app is quit and reopened.
+- List a disabled version as `(Disabled)` in the Versions menu, and say `(disabled)` in the status bar while it is on screen. The side-by-side comparison passes over disabled versions too.
+
 ## v0.2.13 — 2026-12-02
 
 - Add **View → Compare Side by Side** (**⌃⌘C**). The window shows two versions at once: the earlier version on the left and the version being read on the right, each under a line that gives its version number and time. The left pane holds the nearest earlier version whose words differ.

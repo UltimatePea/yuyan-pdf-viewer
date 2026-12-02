@@ -8,7 +8,7 @@ A native macOS PDF viewer for papers that are continuously rebuilt with LaTeX. A
 
 [Download the latest release](https://github.com/UltimatePea/yuyan-pdf-viewer/releases/latest).
 
-Unzip `Yuyan-PDF-Viewer-v0.2.13-macos-arm64.zip`, then open `阅卷.app` or move it to Applications.
+Unzip `Yuyan-PDF-Viewer-v0.2.14-macos-arm64.zip`, then open `阅卷.app` or move it to Applications.
 
 - **Apple Silicon (arm64), macOS 26 or newer.** Intel builds are not included.
 - Node/V8 and all non-system dynamic libraries are bundled. No Homebrew or Node installation is required to run the release.
@@ -26,7 +26,7 @@ Unzip `Yuyan-PDF-Viewer-v0.2.13-macos-arm64.zip`, then open `阅卷.app` or move
 - The bottom status shows the last successful PDF update in system-local time, including seconds (`YYYY-MM-DD HH:mm:ss`); unchanged content does not reset it.
 - Text anchors preserve the reading passage and its viewport position across page insertion/deletion, with coordinate fallback for image-only pages.
 - Persistent jump points with direct top-bar buttons, optional names, and keyboard shortcuts.
-- PDF version history, stored on disk, with Previous, Next and Latest navigation and menu items to remove versions.
+- PDF version history, stored on disk, with Previous, Next and Latest navigation and menu items to disable or remove versions.
 - Change highlights between consecutive versions: added words in green, words the next version deletes in red. On by default; **View → Highlight Changes** turns them off.
 - An overview bar along the left edge marks where the changes are in the whole document, and **↑ / ↓** buttons step through them.
 - A side-by-side comparison shows the earlier version on the left and the version being read on the right, with aligned scrolling. **View → Compare Side by Side** (**⌃⌘C**) turns it on.
@@ -47,13 +47,20 @@ Every successfully loaded content change is retained as an immutable PDF snapsho
 
 **Stored versions.** Versions are kept in `~/Library/Application Support/YuyanPDFViewer/Versions/`, in one folder for each PDF. Each version is a copy of the PDF, named by its time and content hash, with two cache files that hold its extracted lines and words. When a PDF is opened, its latest stored version is shown at once, and the file on disk is then read as usual; older versions are read only when they are shown or compared, and every version captured or read during a session stays in memory until the app quits. Nothing is removed automatically, so the folder grows with every rebuild: a 200-page paper takes about 3 MB for each version. The last line of the **Versions** menu shows how many versions of the document are stored and their size. A version that cannot be written is kept for the session, and the status bar says `not saved to disk`.
 
+**Disabling versions.** A disabled version is passed over when versions are compared: the versions before and after it are compared with each other, as if it were not there. So when one build contains an edit you did not want and a later build reverts it, disable the version in between, and the highlights show only the real difference. Nothing is deleted. The version stays in the history and on disk, and it can be enabled again at any time. The **Versions** menu has two items for this, without shortcuts:
+
+- **Disable This Version** disables the version on screen. The item is ticked while that version is disabled; choose it again to enable the version.
+- **Disable Version** lists every version, with a tick on each disabled one. Choose a version to disable it, or to enable it again, without leaving the version on screen.
+
+A disabled version can still be viewed. The **Versions** menu lists it as `(Disabled)`, and the status bar says `(disabled)` while it is on screen; it is then compared with its enabled neighbours. The side-by-side comparison passes over disabled versions too. The choice is stored with the version, so it is still there after the app is quit and reopened.
+
 **Removing versions.** The **Versions** menu has three items for this, without shortcuts:
 
 - **Remove This Version** removes the version on screen and shows the one after it, or the one before it if it was the latest.
 - **Remove Version** lists every version; choose one to remove it without leaving the version on screen.
 - **Remove Earlier Versions…** removes every version before the one on screen.
 
-A removed version is deleted from memory and from disk and cannot be restored, so each removal asks for confirmation first. For a single version the confirmation has a **Do not ask again** box; **Remove Earlier Versions…** always asks. To be asked again, run `defaults delete org.yuyan.reader RemoveVersionsWithoutAsking`. The last remaining version cannot be removed. Once a version is gone, its neighbours are compared with each other. So when one build contains an edit you did not want and a later build reverts it, remove the version in between: the highlights then show only the real difference. Removing versions never touches the PDF itself. If the latest version is removed while the file still has that content, the content is recorded again the next time the file is read.
+A removed version is deleted from memory and from disk and cannot be restored, so each removal asks for confirmation first. For a single version the confirmation has a **Do not ask again** box; **Remove Earlier Versions…** always asks. To be asked again, run `defaults delete org.yuyan.reader RemoveVersionsWithoutAsking`. The last remaining version cannot be removed. Once a version is gone, its neighbours are compared with each other. To pass over a version in the comparison without deleting it, disable it instead. Removing versions never touches the PDF itself. If the latest version is removed while the file still has that content, the content is recorded again the next time the file is read.
 
 Explicit SyncTeX navigation returns to Latest, because the source and SyncTeX files describe the current build. [Changelog](CHANGELOG.md).
 
@@ -65,7 +72,7 @@ Each version is compared with its neighbours, word by word. Words **added** sinc
 - Layout changes are not changes. Margin line numbers (such as those of `lineno`), page numbers in arabic or roman numerals, running headers and footers, rebroken lines and words re-hyphenated at a line end are ignored. Text that only moved to another page, or that PDFKit reports in another order while it stands in the same place, is not marked. Text that really moved within a page is marked.
 - This holds for whole passages too: a paragraph pushed past a full page of figures, a footnote that follows its reference to the next page, a table column that PDFKit reads at another point of the page. Such a passage is taken out of both versions and the rest is compared again.
 - Words with the same characters that are split differently are not marked: a long unspaced string broken at a line end without a hyphen, or words that PDFKit separates in one version and joins in the other.
-- A rebuild that changes no words is passed over. Each version is compared with the nearest earlier and the nearest later version whose words differ, so a rebuild without edits keeps the highlights of the last change.
+- A rebuild that changes no words is passed over. Each version is compared with the nearest earlier and the nearest later version whose words differ, so a rebuild without edits keeps the highlights of the last change. Disabled versions are passed over as well.
 - Change highlights and search highlights are shown together, and are rebuilt after refreshes, version changes and reopening a document. They use the extracted text only and never modify the PDF.
 - Each snapshot in the history also keeps its word list, about 24 bytes per word.
 
@@ -79,7 +86,7 @@ The comparison is heuristic. It follows the order in which PDFKit extracts text,
 
 ## Compare side by side
 
-**View → Compare Side by Side** (**⌃⌘C**) shows two versions in one window: the earlier version on the left and the version you are reading on the right. A line above each pane gives its version number and time. The left pane holds the nearest earlier version whose words differ, which is the version the green highlights are measured against. The menu item needs at least two versions. The setting belongs to the window and is not kept across launches.
+**View → Compare Side by Side** (**⌃⌘C**) shows two versions in one window: the earlier version on the left and the version you are reading on the right. A line above each pane gives its version number and time. The left pane holds the nearest earlier version whose words differ and that is not disabled, which is the version the green highlights are measured against. The menu item needs at least two versions. The setting belongs to the window and is not kept across launches.
 
 - **Aligned scrolling.** The two panes scroll together. A line that both versions have stands at the same height in both panes, measured at a reference line three tenths below the top of the view. Where one version has more text or more empty space, the other pane waits. The difference is made up in the space between lines, so the lines just before and just after a change are level in both panes.
 - **Either pane leads.** Scroll either pane with the trackpad or its scroller, or click in it and use the keyboard, and the other pane follows. Page navigation, search, the outline, jump points and **↑ / ↓** move the right pane; the left pane follows.
