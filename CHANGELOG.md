@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.11 — 2026-12-02
+
+- Fix a change mark that appeared where nothing had changed, at the top of a page on which a display that begins with ↦ continues from the previous page. PDFKit lets such a line start on the last character of the line before it. At the top of a page that line is a margin line number, so the number's last digit was read as a word of the display and was marked whenever an edit elsewhere shifted the numbering.
+- Read each character of a page once: a later line no longer repeats characters that an earlier line already covers.
+- Rebuild the cached word lists of stored versions the first time each version is shown or compared, so opening a document with stored versions is slower once.
+
 ## v0.2.10 — 2026-11-25
 
 - Add an outline panel at the left of the window for PDFs that have an outline. It lists titles and page numbers. Clicking an entry puts its place at the top of the view, and the entry of the section being read is selected and follows scrolling.

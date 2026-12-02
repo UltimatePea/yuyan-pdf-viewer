@@ -43,6 +43,8 @@ typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} Diff
 @interface DiffWords : NSObject
 @property NSMutableData *tokens,*lines;
 @property NSMutableArray<NSString *> *words;
+@property NSMutableIndexSet *taken;
+@property NSUInteger takenPage;
 @property BOOL failed;
 - (NSRect)boundsOf:(NSRange)range page:(PDFPage *)page;
 - (void)addLine:(PDFSelection *)line page:(PDFPage *)page index:(NSUInteger)index text:(NSString *)text box:(NSRect)box;
@@ -65,18 +67,23 @@ typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} Diff
     if(self.failed)return;
     NSUInteger first=self.tokens.length/sizeof(DiffToken),ranges=[line numberOfTextRangesOnPage:page];
     NSMutableArray<NSString *> *words=self.words;NSCharacterSet *space=NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    // 文言：一字不再取。汉语：PDFKit 报告的行可以互相重叠：以 ↦ 开头的公式行，其范围从上一行的最后一个字符起算（macOS 27 实测）。
+    // 在页首，“上一行”是页边行号，于是行号的末位数字成了公式行的第一个词，行号一变就被标为改动。同一页上已被前面的行取过的字符不再取。
+    if(!self.taken||self.takenPage!=index){self.taken=[NSMutableIndexSet new];self.takenPage=index;}
+    NSMutableIndexSet *taken=self.taken;
     for(NSUInteger r=0;r<ranges;r++){
         NSRange range=[line rangeAtIndex:r onPage:page];
         if(range.location>text.length||range.length>text.length-range.location)continue;
         NSUInteger start=NSNotFound;
         for(NSUInteger c=range.location;c<=NSMaxRange(range);c++){
-            BOOL gap=c==NSMaxRange(range)||[space characterIsMember:[text characterAtIndex:c]];
+            BOOL gap=c==NSMaxRange(range)||[taken containsIndex:c]||[space characterIsMember:[text characterAtIndex:c]];
             if(!gap&&start==NSNotFound)start=c;
             if(!gap||start==NSNotFound)continue;
             NSString *word=DiffWord([text substringWithRange:NSMakeRange(start,c-start)]);
             DiffToken token={.key=DiffHash(word),.loc=(uint32_t)start,.page=(uint16_t)MIN(index,UINT16_MAX),.len=(uint16_t)MIN(c-start,UINT16_MAX),.top=(float)NSMaxY(box),.tall=(uint16_t)MAX(0,MIN(box.size.height*8,UINT16_MAX)),.flags=0};
             [self.tokens appendBytes:&token length:sizeof token];[words addObject:word];start=NSNotFound;
         }
+        [taken addIndexesInRange:range];
     }
     NSUInteger count=words.count-first;if(!count)return;
     DiffToken *t=(DiffToken *)self.tokens.mutableBytes+first;

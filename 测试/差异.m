@@ -12,11 +12,13 @@
 // 整段都在页边时位于左缘小框内；stretched 或只部分属于页边时是横跨整行的宽框（macOS 27 对并入行尾的行号如此报告）。其余字符每列 6pt。
 @interface TestWords : DiffWords
 @property NSString *text;
-@property NSIndexSet *margin;
+@property NSIndexSet *margin,*merged;
 @property BOOL stretched;
 @end
 @implementation TestWords
 - (NSRect)boundsOf:(NSRange)range page:(PDFPage *)page {
+    // 文言：跨行相并之字，其框既宽且高。汉语：merged 中的字符被 PDFKit 跨行并在一起，报告为一个又宽又高的框（实测 75×108pt）。
+    if([self.merged intersectsIndexesInRange:range])return NSMakeRect(48,0,75,108);
     if([self.margin intersectsIndexesInRange:range])return self.stretched||![self.margin containsIndexesInRange:range]?NSMakeRect(-80,0,377,13.8):NSMakeRect(40,0,3.3*range.length,12);
     NSUInteger start=[self.text rangeOfString:@"\n" options:NSBackwardsSearch range:NSMakeRange(0,range.location)].location,column=0;
     for(NSUInteger i=start==NSNotFound?0:start+1;i<range.location;i++)if(![self.margin containsIndex:i])column++;
@@ -70,6 +72,12 @@ static NSData *TokensAs(NSArray<NSString *> *pages,BOOL stretched){
     return [words finish];
 }
 static NSData *Tokens(NSArray<NSString *> *pages){return TokensAs(pages,NO);}
+// One page whose lines are given by their character ranges, which may overlap or come out of order as PDFKit's do.
+static NSData *TokensIn(NSString *text,NSIndexSet *margin,NSIndexSet *merged,const NSRange *ranges,NSUInteger count){
+    TestWords *words=[TestWords new];words.text=text;words.margin=margin;words.merged=merged;PDFDocument *document=[PDFDocument new];PDFPage *page=[PDFPage new];
+    for(NSUInteger i=0;i<count;i++){TestLine *line=[[TestLine alloc]initWithDocument:document];line.range=ranges[i];[words addLine:line page:page index:0 text:text box:NSMakeRect(72,700-12.0*i,400,12)];}
+    return [words finish];
+}
 // Runs as [page, start, length], without their vertical extent.
 static NSArray *Spans(NSArray<NSArray<NSNumber *> *> *runs){NSMutableArray *out=[NSMutableArray new];for(NSArray *run in runs)[out addObject:[run subarrayWithRange:NSMakeRange(0,3)]];return out;}
 static NSString *Marked(NSArray<NSString *> *pages,NSData *tokens,NSData *flags){
@@ -219,6 +227,19 @@ int main(void){@autoreleasepool{
     NSArray *wanted=@[@{@"page":@0,@"top":@700,@"bottom":@638,@"added":@2,@"deleted":@1},@{@"page":@0,@"top":@500,@"bottom":@488,@"added":@1,@"deleted":@0},@{@"page":@2,@"top":@330,@"bottom":@288,@"added":@1,@"deleted":@1}];
     Check([sets isEqual:wanted],@"nearby changes on a page form one set, ordered by page and from the top down");
     Check(!DiffSets(@[]).count&&DiffSets(@[@[@1,@100,@90,@NO],@[@1,@59,@50,@NO]]).count==2&&DiffSets(@[@[@1,@100,@90,@NO],@[@1,@60,@50,@NO]]).count==1,@"changes more than 30pt apart are separate sets");
+    // PDFKit lets the line of a display that begins with ↦ start on the last character of the line before it. At the top of a page that
+    // line is a margin number, so its last digit would be read again, as a word of the display line, and change with the numbering.
+    NSData *(^display)(NSString *)=^NSData *(NSString *number){
+        NSString *text=[number stringByAppendingString:@"\n→ alpha beta\nplain text\n"];NSUInteger digits=number.length;
+        NSRange ranges[]={NSMakeRange(0,digits+1),NSMakeRange(digits-1,15),NSMakeRange(digits+14,11)};
+        return TokensIn(text,[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,digits)],[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(digits-1,3)],ranges,3);
+    };
+    diff=DiffCompute(display(@"4011"),display(@"4005"),nil,nil);
+    Check([diff[@"deleted"] isEqual:@0]&&[diff[@"added"] isEqual:@0],@"a line that starts on the last digit of a margin number does not read that digit as a word");
+    NSData *shared=display(@"4005");const DiffToken *read=shared.bytes;
+    Check(shared.length/sizeof(DiffToken)==6&&read[0].flags==DiffIgnored&&read[1].loc==5&&read[1].len==1&&!read[1].flags,@"characters shared by two lines are read once, with the earlier line");
+    NSRange apart[]={NSMakeRange(10,6),NSMakeRange(0,10)};
+    Check(TokensIn(@"one two) \nthree\n",[NSIndexSet new],[NSIndexSet new],apart,2).length/sizeof(DiffToken)==3,@"lines reported out of order are all read");
     Check(sizeof(DiffToken)==24,@"a word takes 24 bytes");
     printf("{\"passed\":%d}\n",Passed);
 }}

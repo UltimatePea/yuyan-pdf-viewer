@@ -43,7 +43,7 @@ static BOOL Background(void) {return [NSProcessInfo.processInfo.environment[@"YY
 // 按文件名排序即时间顺序，不另设索引，删除版本就是删除文件。同名的 .words 与 .lines 是取词、取行结果的缓存（LZFSE 压缩），
 // 缺失、损坏、格式号不符或系统版本不同（PDFKit 的取文结果可能随系统变化）时，从 PDF 重新提取并重写。
 // 取行或取词的结果有变时须将 StoreFormat 加一。后台测试模式下只有设置了 YY_VERSIONS_DIRECTORY 才启用，绝不触碰用户的版本库。
-static const NSInteger StoreFormat=1;
+static const NSInteger StoreFormat=2;
 static NSArray<NSString *> *StoreParts(void) {return @[@"pdf",@"words",@"lines"];}
 static NSString *StoreBase(void) {
     NSString *base=NSProcessInfo.processInfo.environment[@"YY_VERSIONS_DIRECTORY"];
