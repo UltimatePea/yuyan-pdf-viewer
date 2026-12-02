@@ -82,7 +82,7 @@ static void StoreMeasure(NSMutableDictionary *snapshot) {
 // 文言：左缘立条，以观全卷之改：绿者增，红者将删。汉语：窗口左缘的概览条，自上而下代表整份文档，如同带标记的滚动条。
 // 右半绿色是相对前一版新增之处，左半红色是下一版将删去之处；灰块是当前可见的范围，细框是刚跳到的那一处。
 // 点击或拖动即跳到相应位置。所有位置都是 0 到 1 之间的文档比例。
-static const CGFloat StripWidth=14,ChangeLine=.3;
+static const CGFloat StripWidth=14,ChangeLine=.3,CompareHead=18,CompareHold=4;
 @interface ChangeStrip : NSView
 @property NSArray<NSArray<NSNumber *> *> *marks;
 @property double visibleStart,visibleEnd,currentStart,currentEnd;
@@ -205,7 +205,19 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
 @property NSButton *previousChangeButton,*nextChangeButton;
 @property NSArray<NSDictionary *> *changeSets;
 @property NSInteger changeIndex;
-@property (weak) NSClipView *watchedClip;
+@property (weak) NSClipView *watchedClip,*watchedOtherClip;
+// 并排对照：左栏 other 显示用来比较的较早版本，右栏 pdf 仍是所览版本。
+@property DropPDF *other;
+@property NSTextField *otherLabel,*ownLabel;
+@property NSBox *compareLine;
+@property NSMenuItem *compareItem;
+@property BOOL comparing,syncing;
+@property NSInteger otherIndex;
+@property NSUInteger otherPageChanges;
+@property NSData *pairs,*pairDepths;
+@property (weak) PDFView *leader;
+@property NSArray<PDFSelection *> *otherSelections;
+@property NSMapTable<PDFDocument *,NSData *> *heights;
 @property NSScrollView *outlineScroll;
 @property OutlineList *outlineView;
 @property OutlineEdge *outlineEdge;
@@ -291,6 +303,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.nextChangeItem=[self item:@"Next Change" action:@selector(nextChange:) key:[NSString stringWithFormat:@"%C",(unichar)NSDownArrowFunctionKey] menu:view];
     self.previousChangeItem.keyEquivalentModifierMask=self.nextChangeItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagOption;
     self.outlineItem=[self item:@"Outline" action:@selector(toggleOutline:) key:@"s" menu:view];self.outlineItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagControl;self.outlineItem.state=OutlineShown?NSControlStateValueOn:NSControlStateValueOff;
+    self.compareItem=[self item:@"Compare Side by Side" action:@selector(toggleCompare:) key:@"c" menu:view];self.compareItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagControl;
     self.jumpPoints=[NSMutableArray new];
     self.jumpMenu=[[NSMenu alloc]initWithTitle:@"Jump Points"];
     [bar addItemWithTitle:@"Jump Points" action:nil keyEquivalent:@""].submenu=self.jumpMenu;
@@ -306,6 +319,12 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.pdf=[[DropPDF alloc]initWithFrame:NSMakeRect(0,30,980,744)];self.pdf.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     self.pdf.displayMode=kPDFDisplaySinglePageContinuous;self.pdf.autoScales=NO; self.pdf.backgroundColor=NSColor.windowBackgroundColor;
     [self.pdf registerForDraggedTypes:@[NSPasteboardTypeFileURL]];[root addSubview:self.pdf];
+    self.other=[[DropPDF alloc]initWithFrame:NSMakeRect(0,30,10,744)];self.other.displayMode=kPDFDisplaySinglePageContinuous;self.other.autoScales=NO;self.other.backgroundColor=NSColor.windowBackgroundColor;
+    [self.other registerForDraggedTypes:@[NSPasteboardTypeFileURL]];self.other.hidden=YES;[root addSubview:self.other];[self.other setAccessibilityLabel:@"Earlier version"];
+    self.compareLine=[[NSBox alloc]initWithFrame:NSMakeRect(0,30,1,744)];self.compareLine.boxType=NSBoxSeparator;self.compareLine.hidden=YES;[root addSubview:self.compareLine];
+    self.otherLabel=[NSTextField labelWithString:@""];self.ownLabel=[NSTextField labelWithString:@""];
+    for(NSTextField *label in @[self.otherLabel,self.ownLabel]){label.font=[NSFont systemFontOfSize:10];label.textColor=NSColor.secondaryLabelColor;label.lineBreakMode=NSLineBreakByTruncatingTail;label.hidden=YES;[root addSubview:label];}
+    self.heights=[NSMapTable weakToStrongObjectsMapTable];self.leader=self.pdf;self.otherIndex=-1;
     self.changeStrip=[[ChangeStrip alloc]initWithFrame:NSMakeRect(0,30,StripWidth,744)];self.changeStrip.autoresizingMask=NSViewHeightSizable;self.changeIndex=-1;
     self.changeStrip.toolTip=@"Changes in this version: green is added, red is deleted by the next version. Click to go there.";[self.changeStrip setAccessibilityLabel:@"Changes overview"];
     __weak Viewer *weak=self;self.changeStrip.clicked=^(double fraction){[weak stripClicked:fraction];};[root addSubview:self.changeStrip];
@@ -343,12 +362,14 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.status=[NSTextField labelWithString:@"Open a PDF to begin"];self.status.frame=NSMakeRect(12,6,956,18);self.status.autoresizingMask=NSViewWidthSizable;self.status.lineBreakMode=NSLineBreakByTruncatingMiddle;[root addSubview:self.status];
     [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(pageChanged:) name:PDFViewPageChangedNotification object:self.pdf];
     [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(scrolled:) name:PDFViewScaleChangedNotification object:self.pdf];
+    [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(otherScrolled:) name:PDFViewScaleChangedNotification object:self.other];
+    [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(otherPageChanged:) name:PDFViewPageChangedNotification object:self.other];
     [[NSDistributedNotificationCenter defaultCenter]addObserver:self selector:@selector(navigationRequest:) name:@"org.yuyan.reader.navigate" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     if(self==AppDelegate)[NSApp finishLaunching];if(!Background()){[self.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];}
 }
 - (void)about:(id)sender {NSAlert *a=[NSAlert new];a.messageText=@"阅卷";a.informativeText=@"Yuyan · Wasm-GC · V8\nNative PDFKit viewer for continuously rebuilt papers.";[a beginSheetModalForWindow:self.window completionHandler:nil];}
-- (void)pageChanged:(id)sender {if(self.pdf.document)self.pageField.stringValue=[NSString stringWithFormat:@"%lu",[self.pdf.document indexForPage:self.pdf.currentPage]+1];[self refreshStrip];[self trackOutline];}
-- (void)windowDidResize:(NSNotification *)n {[self layoutJumpControls];if(self.fit)[self fitWidth:nil];}
+- (void)pageChanged:(id)sender {if(self.pdf.document)self.pageField.stringValue=[NSString stringWithFormat:@"%lu",[self.pdf.document indexForPage:self.pdf.currentPage]+1];[self refreshStrip];[self trackOutline];[self paneMoved:self.pdf];}
+- (void)windowDidResize:(NSNotification *)n {self.leader=self.pdf;[self layoutJumpControls];if(self.fit)[self fitWidth:nil];[self alignFollower];}
 - (void)windowDidBecomeKey:(NSNotification *)n {NSApp.mainMenu=self.menuBar;NSApp.windowsMenu=self.windowMenu;}
 - (void)cycleWindow:(NSInteger)step {
     NSUInteger index=[Windows indexOfObject:self];if(index==NSNotFound||!Windows.count)return;
@@ -403,13 +424,13 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     [self enqueue:1 generation:0];
 }
 - (void)reload:(id)sender {if(self.path)[self enqueue:2 generation:0];}
-- (void)previous:(id)sender {[self.pdf goToPreviousPage:sender];}
-- (void)next:(id)sender {[self.pdf goToNextPage:sender];}
-- (void)page:(id)sender {NSInteger p=self.pageField.integerValue-1;if(p>=0&&p<self.pdf.document.pageCount)[self.pdf goToPage:[self.pdf.document pageAtIndex:p]];}
-- (void)zoomIn:(id)sender {self.fit=NO;[self.pdf zoomIn:sender];}
-- (void)zoomOut:(id)sender {self.fit=NO;[self.pdf zoomOut:sender];}
-- (void)fitWidth:(id)sender {self.fit=YES;PDFPage *p=self.pdf.currentPage?:[self.pdf.document pageAtIndex:0];if(p){NSRect r=[p boundsForBox:self.pdf.displayBox];self.pdf.scaleFactor=MAX(.05,(self.pdf.bounds.size.width-28)/r.size.width);}}
-- (void)setModePreservingPosition:(PDFDisplayMode)mode {[self capture];self.pdf.displayMode=mode;[self positionPage:self.fallbackPage point:self.fallbackPoint offset:self.fallbackOffset];[self refreshStrip];[self trackOutline];}
+- (void)previous:(id)sender {self.leader=self.pdf;[self.pdf goToPreviousPage:sender];}
+- (void)next:(id)sender {self.leader=self.pdf;[self.pdf goToNextPage:sender];}
+- (void)page:(id)sender {NSInteger p=self.pageField.integerValue-1;self.leader=self.pdf;if(p>=0&&p<self.pdf.document.pageCount)[self.pdf goToPage:[self.pdf.document pageAtIndex:p]];}
+- (void)zoomIn:(id)sender {self.fit=NO;self.leader=self.pdf;[self.pdf zoomIn:sender];}
+- (void)zoomOut:(id)sender {self.fit=NO;self.leader=self.pdf;[self.pdf zoomOut:sender];}
+- (void)fitWidth:(id)sender {self.fit=YES;self.leader=self.pdf;PDFPage *p=self.pdf.currentPage?:[self.pdf.document pageAtIndex:0];if(p){NSRect r=[p boundsForBox:self.pdf.displayBox];self.pdf.scaleFactor=MAX(.05,(self.pdf.bounds.size.width-28)/r.size.width);}}
+- (void)setModePreservingPosition:(PDFDisplayMode)mode {[self capture];self.leader=self.pdf;self.pdf.displayMode=mode;[self positionPage:self.fallbackPage point:self.fallbackPoint offset:self.fallbackOffset];[self refreshStrip];[self trackOutline];}
 - (void)mode:(id)sender {[self setModePreservingPosition:self.pdf.displayMode==kPDFDisplaySinglePageContinuous?kPDFDisplaySinglePage:kPDFDisplaySinglePageContinuous];}
 - (void)follow:(NSMenuItem *)sender {self.follow=!self.follow;sender.state=self.follow?NSControlStateValueOn:NSControlStateValueOff;}
 - (void)find:(id)sender {[self.window makeFirstResponder:self.search];}
@@ -426,6 +447,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
 - (void)stepSearch:(NSInteger)step {
     if(![self.searchQuery isEqual:self.search.stringValue])[self rebuildSearch];
     NSInteger count=self.searchMatches.count;if(!count)return;
+    self.leader=self.pdf;
     self.searchIndex=self.searchIndex<0?(step>0?0:count-1):(self.searchIndex+step+count)%count;
     PDFSelection *selection=[self.searchMatches[self.searchIndex] copy];selection.color=[NSColor.systemOrangeColor colorWithAlphaComponent:.65];
     [self.pdf setCurrentSelection:selection animate:NO];[self.pdf scrollSelectionToVisible:nil];
@@ -476,6 +498,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.anchors=anchors;
 }
 - (void)positionPage:(NSInteger)index point:(NSPoint)point offset:(NSPoint)offset {
+    self.leader=self.pdf;
     if(!self.pdf.document.pageCount)return;index=MAX(0,MIN(index,(NSInteger)self.pdf.document.pageCount-1));PDFPage *p=[self.pdf.document pageAtIndex:index];
     [self.pdf goToPage:p];[self.pdf layoutDocumentView];
     NSView *dv=self.pdf.documentView;NSClipView *clip=(NSClipView *)dv.superview;
@@ -502,6 +525,7 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     if(!self.candidate)return;
     // 换上新文档的那一刻正文先回到别处，目录栏不应跟着跳：先按住，提交完再定。
     [self holdOutline];
+    self.leader=self.pdf;if(self.other.document==self.candidate){self.syncing=YES;self.other.document=nil;self.syncing=NO;}
     BOOL initial=self.pdf.document==nil;self.pdf.document=self.candidate;self.lines=self.candidateLines;self.digest=self.candidateDigest;self.lastUpdated=self.candidateTime;self.versionIndex=self.candidateVersionIndex;self.skippedTextLines=self.candidateSkippedTextLines;[self clearCandidate];self.commits++;
     [self rebuildOutline];self.pdf.displayMode=self.savedMode; if(initial||self.fit)[self fitWidth:nil];else self.pdf.scaleFactor=self.savedScale;
     if(!initial){if(line>=0&&line<self.lines.count){NSDictionary *l=self.lines[line];NSPoint off=anchor>=0&&anchor<self.anchors.count?NSPointFromString(self.anchors[anchor][@"offset"]):self.fallbackOffset;[self positionPage:[l[@"page"] integerValue] point:NSRectFromString(l[@"rect"]).origin offset:off];}else [self positionPage:self.fallbackPage point:self.fallbackPoint offset:self.fallbackOffset];}
@@ -531,23 +555,48 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
 }
 - (void)applyHighlights {
     NSMutableArray *all=[NSMutableArray arrayWithArray:self.addedSelections?:@[]];[all addObjectsFromArray:self.deletedSelections?:@[]];[all addObjectsFromArray:self.searchMatches?:@[]];
-    self.pdf.highlightedSelections=all;
+    self.pdf.highlightedSelections=all;self.other.highlightedSelections=self.otherSelections?:@[];
 }
+// 并排对照时，左栏显示用来比较的那个较早版本（此前最近的有词改动的版本），它被删去的词在左栏染红；右栏只染新增的词。
+// 概览条上的红色标记与“上一处/下一处”把左栏的删除换算到右栏相应的位置，逐处浏览时增删都能走到。
 - (void)rebuildDiff {
-    self.addedSelections=@[];self.deletedSelections=@[];self.addedWords=0;self.deletedWords=0;
+    self.addedSelections=@[];self.deletedSelections=@[];self.otherSelections=@[];self.addedWords=0;self.deletedWords=0;self.pairs=nil;
     NSMutableArray<NSArray<NSNumber *> *> *marks=[NSMutableArray new];
-    NSInteger index=self.versionIndex,count=self.history.count;PDFDocument *document=self.pdf.document;
-    if(DiffHints&&document&&index>=0&&index<count&&self.history[index][@"doc"]==document){
+    NSInteger index=self.versionIndex,count=self.history.count,before=-1;PDFDocument *document=self.pdf.document;
+    BOOL shown=document&&index>=0&&index<count&&self.history[index][@"doc"]==document;NSDictionary *since=nil;
+    if(shown&&(DiffHints||self.comparing)){
         @try{
-            NSDictionary *current=self.history[index],*diff=[self changeAt:index step:-1];
-            if(diff){self.addedWords=[diff[@"added"] unsignedIntegerValue];self.addedSelections=DiffSelections(document,current[@"words"],diff[@"new"],[NSColor.systemGreenColor colorWithAlphaComponent:.35]);
-                for(NSArray<NSNumber *> *run in DiffRuns(current[@"words"],diff[@"new"]))[marks addObject:@[run[0],run[3],run[4],@NO]];}
-            diff=[self changeAt:index step:1];
-            if(diff){self.deletedWords=[diff[@"deleted"] unsignedIntegerValue];self.deletedSelections=DiffSelections(document,current[@"words"],diff[@"old"],[NSColor.systemRedColor colorWithAlphaComponent:.35]);
-                for(NSArray<NSNumber *> *run in DiffRuns(current[@"words"],diff[@"old"]))[marks addObject:@[run[0],run[3],run[4],@YES]];}
-        }@catch(NSException *exception){self.addedSelections=@[];self.deletedSelections=@[];self.addedWords=0;self.deletedWords=0;[marks removeAllObjects];}
+            for(NSInteger other=index-1;other>=0&&before<0;other--){
+                NSDictionary *diff=[self diffFrom:self.history[other] to:self.history[index]];if(!diff)break;
+                if([diff[@"added"] unsignedIntegerValue]||[diff[@"deleted"] unsignedIntegerValue]){before=other;since=diff;}
+            }
+        }@catch(NSException *exception){before=-1;since=nil;}
     }
-    [self applyHighlights];[self showChanges:marks];
+    if(self.comparing)self.pairs=since[@"pairs"];
+    [self showOther:before];
+    if(shown&&DiffHints){
+        @try{
+            NSDictionary *current=self.history[index];
+            if(since){self.addedWords=[since[@"added"] unsignedIntegerValue];self.addedSelections=DiffSelections(document,current[@"words"],since[@"new"],[NSColor.systemGreenColor colorWithAlphaComponent:.35]);
+                for(NSArray<NSNumber *> *run in DiffRuns(current[@"words"],since[@"new"]))[marks addObject:@[run[0],run[3],run[4],@NO]];}
+            if(self.comparing){
+                if(since&&self.other.document){
+                    NSDictionary *was=self.history[before];self.deletedWords=[since[@"deleted"] unsignedIntegerValue];
+                    self.otherSelections=DiffSelections(self.other.document,was[@"words"],since[@"old"],[NSColor.systemRedColor colorWithAlphaComponent:.35]);
+                    for(NSArray<NSNumber *> *run in DiffRuns(was[@"words"],since[@"old"])){
+                        NSUInteger page;CGFloat y;[self placeIn:self.pdf depth:[self mapDepth:[self depthIn:self.other page:run[0].unsignedIntegerValue y:run[3].doubleValue] toOther:NO] page:&page y:&y];
+                        CGFloat floor=NSMinY([[document pageAtIndex:page] boundsForBox:self.pdf.displayBox]);
+                        [marks addObject:@[@(page),@(y),@(MAX(floor,y-MAX(1,run[3].doubleValue-run[4].doubleValue))),@YES,run[0],run[3]]];
+                    }
+                }
+            } else {
+                NSDictionary *diff=[self changeAt:index step:1];
+                if(diff){self.deletedWords=[diff[@"deleted"] unsignedIntegerValue];self.deletedSelections=DiffSelections(document,current[@"words"],diff[@"old"],[NSColor.systemRedColor colorWithAlphaComponent:.35]);
+                    for(NSArray<NSNumber *> *run in DiffRuns(current[@"words"],diff[@"old"]))[marks addObject:@[run[0],run[3],run[4],@YES]];}
+            }
+        }@catch(NSException *exception){self.addedSelections=@[];self.deletedSelections=@[];self.otherSelections=@[];self.addedWords=0;self.deletedWords=0;[marks removeAllObjects];}
+    }
+    [self applyHighlights];[self showChanges:marks];[self alignFollower];
 }
 
 // 文言：改处可逐一而览，亦可于左条一望而知。汉语：概览条与“上一处/下一处”。位置以文档比例计：页序加页内自上而下的比例，除以页数；
@@ -565,7 +614,9 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
 }
 - (double)fractionOfSet:(NSInteger)index edge:(NSString *)edge {NSDictionary *set=self.changeSets[index];return [self fractionForPage:[set[@"page"] unsignedIntegerValue] y:[set[edge] doubleValue]];}
 - (NSClipView *)clipView {NSClipView *clip=(NSClipView *)self.pdf.documentView.superview;return [clip isKindOfClass:NSClipView.class]?clip:nil;}
-- (void)scrolled:(NSNotification *)note {[self refreshStrip];[self trackOutline];}
+- (void)scrolled:(NSNotification *)note {[self refreshStrip];[self trackOutline];[self paneMoved:self.pdf];}
+- (void)otherScrolled:(NSNotification *)note {[self paneMoved:self.other];}
+- (void)otherPageChanged:(NSNotification *)note {self.otherPageChanges++;[self paneMoved:self.other];}
 - (void)refreshStrip {
     // 概览条隐藏时目录栏仍要随滚动更新，故先登记滚动通知。
     NSClipView *clip=[self clipView];
@@ -587,8 +638,12 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.previousChangeButton.enabled=self.nextChangeButton.enabled=self.changeSets.count>0;
     [self refreshStrip];
 }
-- (BOOL)validateMenuItem:(NSMenuItem *)item {return item.action==@selector(previousChange:)||item.action==@selector(nextChange:)?self.changeSets.count>0:item.action==@selector(toggleOutline:)?self.outlineNodes.count>0:YES;}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if(item.action==@selector(toggleCompare:))return self.comparing||self.history.count>1;
+    return item.action==@selector(previousChange:)||item.action==@selector(nextChange:)?self.changeSets.count>0:item.action==@selector(toggleOutline:)?self.outlineNodes.count>0:YES;
+}
 - (void)showPage:(NSUInteger)index y:(CGFloat)y line:(CGFloat)line {
+    self.leader=self.pdf;
     PDFDocument *document=self.pdf.document;if(index>=document.pageCount)return;
     PDFPage *page=[document pageAtIndex:index];NSClipView *clip=[self clipView];CGFloat x=clip?clip.bounds.origin.x:0;
     [self.pdf goToPage:page];[self.pdf layoutDocumentView];
@@ -605,6 +660,14 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     self.changeIndex=index;
     self.changeStrip.currentStart=[self fractionOfSet:index edge:@"top"];self.changeStrip.currentEnd=[self fractionOfSet:index edge:@"bottom"];
     [self pageChanged:nil];self.status.stringValue=[self updatedStatus];
+    // 并排对照时，以删除开头的一处：右栏停在被删文字原先所在的行间，那里的几点对应左栏的整段删除，由右栏的位置换算回去并不精确。
+    // 所以直接把被删文字的上缘放到左栏的基准线上，并让左栏带头；此后用户滚动哪一栏，哪一栏带头。
+    NSNumber *otherPage=set[@"otherPage"];PDFDocument *earlier=self.other.document;
+    if(self.comparing&&otherPage&&!self.other.hidden&&otherPage.unsignedIntegerValue<earlier.pageCount){
+        NSPoint spot=[self spotOf:self.other];PDFPage *shown=[self.other pageForPoint:spot nearest:YES];CGFloat x=shown?[self.other convertPoint:spot toPage:shown].x:0;
+        self.syncing=YES;[self move:self.other toPage:[earlier pageAtIndex:otherPage.unsignedIntegerValue] point:NSMakePoint(x,[set[@"otherTop"] doubleValue]) at:spot];[self followed:self.other];self.syncing=NO;
+        self.leader=self.other;
+    }
 }
 // 文言：所至之处犹在目前，则循序而行；否则自目前所见者始，首尾相续。
 // 汉语：刚到过的那一处还在视口内，就按次序到下一处或上一处。否则“下一处”取视口上缘以下的第一处（已在视口内的改动优先，
@@ -723,6 +786,115 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     if(width!=OutlineWidth){OutlineWidth=width;for(Viewer *viewer in Windows)if(viewer.outlineNodes.count&&OutlineShown)[viewer relayoutKeepingPosition];}
     if(finished&&!Background())[NSUserDefaults.standardUserDefaults setDouble:OutlineWidth forKey:@"OutlineWidth"];
 }
+// 文言：二版并列，其滚相齐。汉语：并排对照。两栏以“文档深度”换算位置：各页首尾相接，自第一页页首起算的点数（页面坐标，与缩放无关）。
+// pairs 给出两个版本相应的行，showOther 把它们换算成锚点；锚点之间按比例内插。没有对应行时按全文比例。
+// 对齐的基准线在视口自上而下 ChangeLine 处，与“下一处”放置改动的位置相同：跳到一处改动时，两栏在改动处对齐。
+- (NSData *)heightsOf:(PDFView *)view {
+    PDFDocument *document=view.document;if(!document)return [NSMutableData dataWithLength:sizeof(double)];
+    NSData *known=[self.heights objectForKey:document];NSUInteger count=document.pageCount;
+    if(known.length==(count+1)*sizeof(double))return known;
+    NSMutableData *out=[NSMutableData dataWithLength:(count+1)*sizeof(double)];double *sum=out.mutableBytes;
+    for(NSUInteger page=0;page<count;page++)sum[page+1]=sum[page]+[[document pageAtIndex:page] boundsForBox:view.displayBox].size.height;
+    [self.heights setObject:out forKey:document];return out;
+}
+- (double)depthIn:(PDFView *)view page:(NSUInteger)index y:(CGFloat)y {
+    PDFDocument *document=view.document;if(index>=document.pageCount)return 0;
+    const double *sum=[self heightsOf:view].bytes;NSRect box=[[document pageAtIndex:index] boundsForBox:view.displayBox];
+    return sum[index]+MAX(0,MIN(box.size.height,NSMaxY(box)-y));
+}
+- (void)placeIn:(PDFView *)view depth:(double)depth page:(NSUInteger *)index y:(CGFloat *)y {
+    PDFDocument *document=view.document;NSUInteger count=document.pageCount;*index=0;*y=0;if(!count)return;
+    const double *sum=[self heightsOf:view].bytes;depth=MAX(0,MIN(depth,sum[count]));NSUInteger low=0,high=count-1;
+    while(low<high){NSUInteger middle=(low+high+1)/2;if(sum[middle]<=depth)low=middle;else high=middle-1;}
+    NSRect box=[[document pageAtIndex:low] boundsForBox:view.displayBox];*index=low;*y=NSMaxY(box)-(depth-sum[low]);
+}
+- (double)mapDepth:(double)depth toOther:(BOOL)toOther {
+    PDFView *source=toOther?self.pdf:self.other,*target=toOther?self.other:self.pdf;
+    double all=((const double *)[self heightsOf:target].bytes)[target.document.pageCount],whole=((const double *)[self heightsOf:source].bytes)[source.document.pageCount];
+    NSUInteger count=self.pairDepths.length/(2*sizeof(double)),from=toOther?0:1,to=1-from,low=0,high=count;const double *d=self.pairDepths.bytes;double result;
+    if(!count)return whole>0?MIN(all,depth*all/whole):0;
+    while(low<high){NSUInteger middle=(low+high)/2;if(d[2*middle+from]<=depth)low=middle+1;else high=middle;}
+    if(!low)result=d[to]-(d[from]-depth);
+    else if(low==count)result=d[2*(count-1)+to]+(depth-d[2*(count-1)+from]);
+    else {double a=d[2*(low-1)+from],b=d[2*low+from],x=d[2*(low-1)+to],z=d[2*low+to];result=b>a?x+(depth-a)/(b-a)*(z-x):x;}
+    return MAX(0,MIN(all,result));
+}
+- (NSPoint)spotOf:(PDFView *)view {return NSMakePoint(NSMidX(view.bounds),NSMaxY(view.bounds)-view.bounds.size.height*ChangeLine);}
+// 把某页上的一点移到视口中的 spot 处。连续显示时不必先翻页：各页的位置都可换算。
+- (void)move:(PDFView *)view toPage:(PDFPage *)page point:(NSPoint)point at:(NSPoint)spot {
+    if(view.displayMode!=kPDFDisplaySinglePageContinuous&&view.displayMode!=kPDFDisplayTwoUpContinuous&&view.currentPage!=page){[view goToPage:page];[view layoutDocumentView];}
+    NSView *content=view.documentView;NSClipView *clip=(NSClipView *)content.superview;if(![clip isKindOfClass:NSClipView.class])return;
+    NSPoint actual=[view convertPoint:point fromPage:page],a=[content convertPoint:actual fromView:view],b=[content convertPoint:spot fromView:view],origin=clip.bounds.origin;
+    origin.x+=a.x-b.x;origin.y+=a.y-b.y;
+    [clip scrollToPoint:[clip constrainBoundsRect:(NSRect){origin,clip.bounds.size}].origin];[(NSScrollView *)clip.superview reflectScrolledClipView:clip];
+}
+// 程序滚动不带“实时滚动”通知：PDFKit 照常重画这一栏露出的部分，却不更新它的当前页（页码框取自它），也不为附近的页面准备低清底图
+//（新页面滚入时先垫着的一层）。替它补发这一通知，被程序滚动的一栏就与用户亲手滚动时走同一条路。翻页式显示时 move 已经翻页，不必。
+- (void)followed:(PDFView *)view {
+    if(view.displayMode==kPDFDisplaySinglePageContinuous||view.displayMode==kPDFDisplayTwoUpContinuous)[[NSNotificationCenter defaultCenter]postNotificationName:NSScrollViewDidLiveScrollNotification object:view.documentView.enclosingScrollView];
+}
+// 文言：一栏动，则彼栏从之。汉语：让跟随的一栏对齐带头的一栏；缩放与显示模式也跟随。
+- (void)alignFollower {
+    if(!self.comparing||self.syncing||self.other.hidden||!self.other.document.pageCount||!self.pdf.document.pageCount)return;
+    PDFView *lead=self.leader==self.other?self.other:self.pdf,*follow=lead==self.pdf?self.other:self.pdf;
+    NSPoint spot=[self spotOf:lead];PDFPage *page=[lead pageForPoint:spot nearest:YES];if(!page)return;
+    NSPoint inside=[lead convertPoint:spot toPage:page];
+    double depth=[self mapDepth:[self depthIn:lead page:[lead.document indexForPage:page] y:inside.y] toOther:lead==self.pdf];
+    NSUInteger index;CGFloat y;[self placeIn:follow depth:depth page:&index y:&y];
+    self.syncing=YES;
+    if(follow.displayMode!=lead.displayMode)follow.displayMode=lead.displayMode;
+    if(fabs(follow.scaleFactor-lead.scaleFactor)>1e-6){follow.scaleFactor=lead.scaleFactor;if(follow==self.pdf)self.fit=NO;}
+    [self move:follow toPage:[follow.document pageAtIndex:index] point:NSMakePoint(inside.x,y) at:[self spotOf:follow]];
+    [self followed:follow];
+    self.syncing=NO;
+}
+// 文言：孰为主，视人之所动。汉语：带头的一栏默认是右栏。用户在左栏滚动、拖动滚动条、缩放或按键时，左栏带头，右栏跟随；
+// 程序对右栏的定位（跳转、搜索、重载后恢复位置）使右栏重新带头。跟随的一栏自身的滚动通知不反过来驱动带头的一栏：
+// 滚过新增的文字时，多处位置对应另一栏的同一处，反向换算会让带头的一栏跳回这段文字的开头。
+- (BOOL)userMoved:(PDFView *)pane {
+    NSEvent *event=NSApp.currentEvent;if(!event||event.window!=self.window)return NO;
+    switch(event.type){
+        case NSEventTypeKeyDown:{NSResponder *first=self.window.firstResponder;return [first isKindOfClass:NSView.class]&&[(NSView *)first isDescendantOf:pane];}
+        case NSEventTypeScrollWheel:case NSEventTypeLeftMouseDown:case NSEventTypeLeftMouseDragged:case NSEventTypeLeftMouseUp:case NSEventTypeMagnify:case NSEventTypeSmartMagnify:case NSEventTypeSwipe:case NSEventTypeGesture:case NSEventTypeBeginGesture:case NSEventTypeEndGesture:
+            return NSPointInRect([pane convertPoint:event.locationInWindow fromView:nil],pane.bounds);
+        default:return NO;
+    }
+}
+- (void)paneMoved:(PDFView *)pane {
+    if(!self.comparing||self.syncing||!self.other.document||!self.pdf.document)return;
+    PDFView *lead=self.leader==self.other?self.other:self.pdf;
+    if(pane!=lead){if(![self userMoved:pane])return;self.leader=pane;}
+    [self alignFollower];
+}
+- (void)watchOther {
+    NSClipView *clip=(NSClipView *)self.other.documentView.superview;if(![clip isKindOfClass:NSClipView.class]||clip==self.watchedOtherClip)return;
+    if(self.watchedOtherClip)[[NSNotificationCenter defaultCenter]removeObserver:self name:NSViewBoundsDidChangeNotification object:self.watchedOtherClip];
+    self.watchedOtherClip=clip;clip.postsBoundsChangedNotifications=YES;
+    [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(otherScrolled:) name:NSViewBoundsDidChangeNotification object:clip];
+}
+// index 是用来比较的版本在历史中的序号，没有则为 -1。
+- (void)showOther:(NSInteger)index {
+    NSDictionary *snapshot=self.comparing&&index>=0&&index<(NSInteger)self.history.count?self.history[index]:nil;PDFDocument *document=snapshot[@"doc"];
+    self.otherIndex=document?index:-1;
+    if(self.other.document!=document){
+        BOOL busy=self.syncing;self.syncing=YES;self.other.document=document;
+        if(document){self.other.displayMode=self.pdf.displayMode;self.other.scaleFactor=self.pdf.scaleFactor;}
+        self.syncing=busy;if(self.leader==self.other)self.leader=self.pdf;
+    }
+    self.ownLabel.stringValue=self.pdf.document&&self.versionIndex>=0&&self.versionIndex<(NSInteger)self.history.count?[NSString stringWithFormat:@"Version %ld · %@",(long)self.versionIndex+1,[self dateText:self.history[self.versionIndex][@"time"]]]:@"";
+    self.otherLabel.stringValue=document?[NSString stringWithFormat:@"Version %ld · %@",(long)index+1,[self dateText:snapshot[@"time"]]]:self.pdf.document?@"No earlier version with different words":@"";
+    // 对齐的锚点见 DiffScrollAnchors：相应的行以上缘相对，两版间距不同之处在空白里追上。
+    NSUInteger count=document&&self.pdf.document?self.pairs.length/sizeof(DiffPair):0;const DiffPair *pair=self.pairs.bytes;
+    NSMutableData *tops=[NSMutableData dataWithLength:2*count*sizeof(double)],*talls=[NSMutableData dataWithLength:count*sizeof(float)];double *d=tops.mutableBytes;float *tall=talls.mutableBytes;
+    for(NSUInteger k=0;k<count;k++){d[2*k]=[self depthIn:self.pdf page:pair[k].newPage y:pair[k].newTop];d[2*k+1]=[self depthIn:self.other page:pair[k].oldPage y:pair[k].oldTop];tall[k]=MIN(pair[k].newTall,pair[k].oldTall);}
+    NSData *depths=DiffScrollAnchors(d,tall,count,CompareHold);
+    self.pairDepths=depths;[self watchOther];
+}
+- (void)toggleCompare:(id)sender {
+    self.comparing=!self.comparing;self.compareItem.state=self.comparing?NSControlStateValueOn:NSControlStateValueOff;self.leader=self.pdf;
+    [self rebuildDiff];[self relayoutKeepingPosition];[self alignFollower];
+    if(self.pdf.document)self.status.stringValue=[self updatedStatus];
+}
 - (void)toggleDiff:(id)sender {
     DiffHints=!DiffHints;if(!Background())[NSUserDefaults.standardUserDefaults setBool:DiffHints forKey:@"HighlightChanges"];
     for(Viewer *viewer in Windows){viewer.diffItem.state=DiffHints?NSControlStateValueOn:NSControlStateValueOff;[viewer rebuildDiff];[viewer layoutJumpControls];if(viewer.fit)[viewer fitWidth:nil];if(viewer.pdf.document)viewer.status.stringValue=[viewer updatedStatus];}
@@ -813,6 +985,9 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     }
     NSArray<NSDictionary *> *removed=[self.history objectsAtIndexes:set];[self.history removeObjectsAtIndexes:set];
     for(NSDictionary *snapshot in removed)[self unstore:snapshot];
+    // PDFKit 在后台队列里逐页分析可见的页面。文档若在排队期间释放，它会拿着已经没有文档的页面去绘制（日志里报 unsupported）。
+    // 被删版本的文档因此多留十秒，让排着的分析做完；刚显示出来就被删的版本才会遇到。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC),dispatch_get_main_queue(),^{[removed count];});
     // 排队中的换版本请求所指的序号已不再对应原来的版本，弃之。
     [self.events filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *event,NSDictionary *bindings){return ![event[@"kind"] isEqual:@7];}]];
     if(next){self.versionIndex=-1;[self.events insertObject:@{@"kind":@7,@"historyIndex":@([self.history indexOfObjectIdenticalTo:next])} atIndex:0];return;}
@@ -972,7 +1147,16 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
     // 标题一列占满页码以外的宽度。
     if(outline)[self.outlineView sizeToFit];
     self.changeStrip.hidden=!DiffHints;self.changeStrip.frame=NSMakeRect(side,30,strip,height);
-    self.pdf.frame=NSMakeRect(side+strip,30,MAX(0,size.width-side-strip),height);[self refreshStrip];[self trackOutline];
+    // 并排对照时正文区域一分为二，各栏上方留一行写明版本；较早的版本在左。
+    CGFloat left=side+strip,room=MAX(0,size.width-left),half=floor((room-1)/2),tall=MAX(0,height-CompareHead);BOOL busy=self.syncing;
+    self.syncing=YES;
+    self.other.hidden=self.compareLine.hidden=self.otherLabel.hidden=self.ownLabel.hidden=!self.comparing;
+    if(self.comparing){
+        self.other.frame=NSMakeRect(left,30,half,tall);self.compareLine.frame=NSMakeRect(left+half,30,1,height);
+        self.pdf.frame=NSMakeRect(left+half+1,30,MAX(0,room-half-1),tall);
+        self.otherLabel.frame=NSMakeRect(left+8,30+tall+2,MAX(0,half-16),CompareHead-4);self.ownLabel.frame=NSMakeRect(left+half+9,30+tall+2,MAX(0,room-half-17),CompareHead-4);
+    } else self.pdf.frame=NSMakeRect(left,30,room,height);
+    self.syncing=busy;[self watchOther];[self refreshStrip];[self trackOutline];
 }
 - (void)jumpButton:(NSButton *)sender {NSMenuItem *item=[NSMenuItem new];item.representedObject=sender.identifier;[self jumpToPoint:item];}
 - (void)quickSetJumpPoint:(id)sender {if(self.pdf.document)[self queueJumpName:@"" snapshot:[self jumpSnapshot]];}
@@ -1153,6 +1337,46 @@ static NSArray<OutlineNode *> *OutlineBuild(PDFOutline *above,PDFDocument *docum
             @"rows":rows,@"selected":@(self.outlineView.selectedRow),@"entries":@(self.outlineOrder.count),@"states":(self.path?OutlineStates[self.path]:nil)?:@{},@"menuEnabled":@([self validateMenuItem:self.outlineItem]),@"menuOn":@(self.outlineItem.state==NSControlStateValueOn),@"key":self.outlineItem.keyEquivalent,
             @"scrollY":@(self.outlineScroll.contentView.bounds.origin.y),@"topPage":@(page?(NSInteger)[self.pdf.document indexForPage:page]:-1),@"topY":@(page?[self.pdf convertPoint:top toPage:page].y:0),@"focused":@(self.window.firstResponder==self.outlineView)};}
     if([op isEqual:@"testFit"]){[self fitWidth:nil];return @0;}
+    // 文言：验并列之观。汉语：并排对照的测试钩子。ownLine、otherLine 是两栏基准线处那一行的文字；ownPlace、otherPlace 是基准线所在的页与页坐标。
+    if([op isEqual:@"inspectCompare"]){
+        NSString *(^lineAt)(PDFView *,NSArray *)=^NSString *(PDFView *view,NSArray *lines){
+            if(!view.document.pageCount||view.hidden)return @"";
+            NSPoint spot=[self spotOf:view];NSString *best=@"";CGFloat nearest=CGFLOAT_MAX;
+            for(NSDictionary *line in lines){
+                NSUInteger number=[line[@"page"] unsignedIntegerValue];if(number>=view.document.pageCount)continue;
+                PDFPage *page=[view.document pageAtIndex:number];if(view.displayMode==kPDFDisplaySinglePage&&page!=view.currentPage)continue;
+                CGFloat distance=fabs(NSMaxY([view convertRect:NSRectFromString(line[@"rect"]) fromPage:page])-spot.y);if(distance<nearest){nearest=distance;best=line[@"text"];}
+            }
+            return best;
+        };
+        NSArray *(^place)(PDFView *)=^NSArray *(PDFView *view){
+            if(!view.document.pageCount||view.hidden)return @[@-1,@0];
+            NSPoint spot=[self spotOf:view];PDFPage *page=[view pageForPoint:spot nearest:YES];
+            return @[@(page?(NSInteger)[view.document indexForPage:page]:-1),@(page?[view convertPoint:spot toPage:page].y:0)];
+        };
+        NSMutableDictionary *earlier=self.otherIndex>=0&&self.otherIndex<(NSInteger)self.history.count?self.history[self.otherIndex]:nil;if(earlier)[self loadFull:earlier];
+        NSMutableArray *deleted=[NSMutableArray new];NSUInteger shown=0;
+        for(PDFSelection *selection in self.otherSelections){if([self.other.highlightedSelections indexOfObjectIdenticalTo:selection]!=NSNotFound)shown++;[deleted addObject:@{@"text":selection.string?:@"",@"page":@([self.other.document indexForPage:selection.pages.firstObject])}];}
+        return @{@"on":@(self.comparing),@"menuOn":@(self.compareItem.state==NSControlStateValueOn),@"menuEnabled":@([self validateMenuItem:self.compareItem]),@"key":self.compareItem.keyEquivalent,
+            @"other":@(self.otherIndex),@"own":@(self.versionIndex),@"otherPages":@(self.other.document.pageCount),@"leader":self.leader==self.other?@"other":@"own",
+            @"otherFrame":NSStringFromRect(self.other.frame),@"ownFrame":NSStringFromRect(self.pdf.frame),@"line":NSStringFromRect(self.compareLine.frame),@"otherLabelFrame":NSStringFromRect(self.otherLabel.frame),@"ownLabelFrame":NSStringFromRect(self.ownLabel.frame),
+            @"hidden":@[@(self.other.hidden),@(self.compareLine.hidden),@(self.otherLabel.hidden),@(self.ownLabel.hidden)],@"otherLabel":self.otherLabel.stringValue,@"ownLabel":self.ownLabel.stringValue,
+            @"zoom":@[@(self.pdf.scaleFactor),@(self.other.scaleFactor)],@"mode":@[@(self.pdf.displayMode),@(self.other.displayMode)],@"fit":@(self.fit),
+            @"deleted":deleted,@"deletedShown":@(shown),@"pairs":@(self.pairs.length/sizeof(DiffPair)),@"otherPageChanges":@(self.otherPageChanges),@"pageField":self.pageField.stringValue,
+            @"pages":@[@(self.pdf.document?(NSInteger)[self.pdf.document indexForPage:self.pdf.currentPage]:-1),@(self.other.document?(NSInteger)[self.other.document indexForPage:self.other.currentPage]:-1)],
+            @"ownLine":lineAt(self.pdf,self.lines),@"otherLine":lineAt(self.other,earlier[@"lines"]?:@[]),@"ownPlace":place(self.pdf),@"otherPlace":place(self.other)};
+    }
+    if([op isEqual:@"testCompare"]){if(self.comparing!=[a[0] boolValue])[self toggleCompare:nil];return @0;}
+    if([op isEqual:@"testCompareMenu"]){if(![self validateMenuItem:self.compareItem])return @0;[NSApp sendAction:self.compareItem.action to:self.compareItem.target from:self.compareItem];return @1;}
+    if([op isEqual:@"testCompareShortcut"]){NSEvent *event=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand|NSEventModifierFlagControl timestamp:0 windowNumber:self.window.windowNumber context:nil characters:@"c" charactersIgnoringModifiers:@"c" isARepeat:NO keyCode:8];return @([self.menuBar performKeyEquivalent:event]);}
+    // 把某页的某个高度放到一栏的基准线上。右栏走程序定位的路径；左栏模拟用户在左栏滚动（左栏带头，并带上用户滚动时才有的“实时滚动”通知）。
+    if([op isEqual:@"testCompareSpot"]){
+        NSUInteger page=[a[1] unsignedIntegerValue];CGFloat y=[a[2] doubleValue];
+        if([a[0] isEqual:@"other"]){if(page>=self.other.document.pageCount)return @0;self.leader=self.other;[self move:self.other toPage:[self.other.document pageAtIndex:page] point:NSMakePoint(72,y) at:[self spotOf:self.other]];[self followed:self.other];[self alignFollower];}
+        else {[self showPage:page y:y line:ChangeLine];[self pageChanged:nil];}
+        return @1;
+    }
+    if([op isEqual:@"testOtherZoom"]){self.leader=self.other;self.other.scaleFactor=[a[0] doubleValue];[self alignFollower];return @0;}
     if([op isEqual:@"testOutline"]){if(OutlineShown!=[a[0] boolValue])[self toggleOutline:nil];return @0;}
     if([op isEqual:@"testOutlineMenu"]){if(![self validateMenuItem:self.outlineItem])return @0;[NSApp sendAction:self.outlineItem.action to:self.outlineItem.target from:self.outlineItem];return @1;}
     if([op isEqual:@"testOutlineShortcut"]){NSEvent *event=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand|NSEventModifierFlagControl timestamp:0 windowNumber:self.window.windowNumber context:nil characters:@"s" charactersIgnoringModifiers:@"s" isARepeat:NO keyCode:1];return @([self.menuBar performKeyEquivalent:event]);}

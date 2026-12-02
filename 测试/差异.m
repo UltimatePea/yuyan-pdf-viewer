@@ -93,7 +93,7 @@ static void Align(const Laid *was,NSUInteger n,const Laid *now,NSUInteger m,BOOL
     for(NSUInteger j=0;j<m;j++){b[j]=now[j].key;pb[j]=now[j].page;tb[j]=(float)now[j].y+12;}
     DiffBox box=boxes?^NSRect(BOOL inNew,NSUInteger word){const Laid *w=(inNew?now:was)+word;return NSMakeRect(w->x,w->y,40,12);}:nil;
     DiffText text=textA?^NSString *(BOOL inNew,NSUInteger word){return (inNew?textB:textA)[word];}:nil;
-    DiffAlign(a,pa,ta,n,b,pb,tb,m,da,db,box,text);
+    DiffAlign(a,pa,ta,n,b,pb,tb,m,da,db,box,text,NULL);
     free(a);free(b);free(pa);free(pb);free(ta);free(tb);
 }
 // Words given as text, all on one line; the marked words of each side come back joined by spaces.
@@ -264,6 +264,10 @@ int main(void){@autoreleasepool{
     NSArray *wanted=@[@{@"page":@0,@"top":@700,@"bottom":@638,@"added":@2,@"deleted":@1},@{@"page":@0,@"top":@500,@"bottom":@488,@"added":@1,@"deleted":@0},@{@"page":@2,@"top":@330,@"bottom":@288,@"added":@1,@"deleted":@1}];
     Check([sets isEqual:wanted],@"nearby changes on a page form one set, ordered by page and from the top down");
     Check(!DiffSets(@[]).count&&DiffSets(@[@[@1,@100,@90,@NO],@[@1,@59,@50,@NO]]).count==2&&DiffSets(@[@[@1,@100,@90,@NO],@[@1,@60,@50,@NO]]).count==1,@"changes more than 30pt apart are separate sets");
+    // 并排对照：删除的范围带着它在旧版中的页与上缘；以删除开头的一处记下它。
+    NSArray<NSDictionary *> *held=DiffSets(@[@[@2,@300,@288,@YES,@1,@520],@[@2,@280,@270,@NO],@[@2,@100,@90,@NO],@[@2,@100,@88,@YES,@1,@130]]);
+    Check(held.count==2&&[held[0][@"otherPage"] isEqual:@1]&&[held[0][@"otherTop"] isEqual:@520]&&[held[1][@"otherPage"] isEqual:@1]&&[held[1][@"otherTop"] isEqual:@130]&&[held[1][@"added"] isEqual:@1]&&[held[1][@"deleted"] isEqual:@1],@"a set that begins with deleted text remembers where that text is in the earlier version");
+    Check(!DiffSets(@[@[@2,@300,@288,@NO],@[@2,@280,@270,@YES,@1,@500]])[0][@"otherPage"]&&!sets[0][@"otherPage"],@"a set that begins with added text does not");
     // PDFKit lets the line of a display that begins with ↦ start on the last character of the line before it. At the top of a page that
     // line is a margin number, so its last digit would be read again, as a word of the display line, and change with the numbering.
     NSData *(^display)(NSString *)=^NSData *(NSString *number){
@@ -378,6 +382,49 @@ int main(void){@autoreleasepool{
     const DiffToken *lone=loneTokens.bytes,*skipping=skippingTokens.bytes,*uneven=unevenTokens.bytes;
     Check(!lone[10].flags&&!lone[32].flags&&!skipping[10].flags&&!skipping[21].flags&&!uneven[10].flags&&!uneven[21].flags,@"a lone letter, numerals that do not run on, and numerals at different heights are compared");
     Check(DiffRoman(@"iv")==4&&DiffRoman(@"IX")==9&&DiffRoman(@"xiv")==14&&DiffRoman(@"mcmxc")==1990&&!DiffRoman(@"iiii")&&!DiffRoman(@"did")&&!DiffRoman(@"Iv")&&!DiffRoman(@"vx")&&!DiffRoman(@""),@"only properly written roman numerals have a value");
+    // 文言：改处滑至行首。汉语：相邻几行的后半相同，删去或新增其中一行：标记落在这一整行上，而不是上一行的后半加本行的开头。
+    NSArray *rowsOld=@[@"r98 keeps its place\nr99 keeps its place\nr100 keeps its place\nr101 keeps its place\n"],*rowsNew=@[@"r98 keeps its place\nr99 keeps its place\nr101 keeps its place\n"];
+    oldTokens=Tokens(rowsOld);newTokens=Tokens(rowsNew);diff=DiffCompute(oldTokens,newTokens,nil,nil);
+    Check([Marked(rowsOld,oldTokens,diff[@"old"]) isEqual:@"r100 keeps its place"]&&[diff[@"added"] isEqual:@0],@"a deleted line among lines with the same ending is marked as that line");
+    diff=DiffCompute(newTokens,oldTokens,nil,nil);
+    Check([Marked(rowsOld,oldTokens,diff[@"new"]) isEqual:@"r100 keeps its place"]&&[diff[@"deleted"] isEqual:@0],@"and so is an added line");
+    uint64_t slideKeys[]={1,5,6,2,5,6,3,5,6};uint32_t slidePages[9]={0};float slideTops[]={700,700,700,680,680,680,660,660,660};uint8_t slid[]={0,1,1,1,0,0,0,0,0},kept[]={0,0,0,1,0,0,0,0,0};
+    DiffSlide(slideKeys,slidePages,slideTops,9,slid);DiffSlide(slideKeys,slidePages,slideTops,9,kept);
+    Check(!slid[1]&&!slid[2]&&slid[3]&&slid[4]&&slid[5]&&Count(slid,9)==3&&kept[3]&&Count(kept,9)==1,@"a change slides only where the words allow it, onto whole lines");
+    // Two equal closing braces side by side on one line: the mark stays on the one the comparison chose.
+    uint64_t braceKeys[]={9,7,7,8};uint32_t bracePages[4]={0};float braceTops[]={700,680,680,660};uint8_t brace[]={0,0,1,0};
+    DiffSlide(braceKeys,bracePages,braceTops,4,brace);
+    Check(brace[2]&&!brace[1]&&Count(brace,4)==1,@"a change does not slide between equal words of one line");
+    // 文言：两版相应之行。汉语：并排对照用的行对应：插入一行之后，其下各行对应到旧版上移一行的位置；新增的行没有对应。
+    // The harness sets lines 12pt apart; the first line of a page has its top at 712.
+    diff=DiffCompute(Tokens(@[@"alpha one\nbeta two\ngamma three\n",@"delta four\n"]),Tokens(@[@"alpha one\nfresh words\nbeta two\ngamma three\n",@"delta four\n"]),nil,nil);
+    const DiffPair *paired=[diff[@"pairs"] bytes];
+    Check([diff[@"pairs"] length]==4*sizeof(DiffPair)&&paired[0].newTop==712&&paired[0].oldTop==712&&paired[1].newTop==688&&paired[1].oldTop==700&&paired[2].newTop==676&&paired[2].oldTop==688&&paired[3].newPage==1&&paired[3].oldPage==1&&paired[3].newTop==712,@"each line with a matched word is paired with its line in the other version");
+    // A line that sits lower in the old version than the line after it would make the scrolling go back; it is left out.
+    DiffPair crossed[]={{0,0,700,700},{0,0,680,300},{0,0,660,660},{0,0,640,640},{1,1,700,700}};
+    NSData *chained=DiffChain([NSData dataWithBytes:crossed length:sizeof crossed]);const DiffPair *chain=chained.bytes;
+    Check(chained.length==4*sizeof(DiffPair)&&chain[1].newTop==660&&chain[3].newPage==1&&!DiffChain([NSData data]).length,@"the paired lines go down both versions together");
+    Check(paired[0].newTall>0&&paired[0].newTall==paired[0].oldTall,@"a pair records the height of its line");
+    // 文言：锚以齐之。汉语：对齐滚动的锚点。两版间距相同处只有行的上缘；不同处在共有的空白里留 4 点，由多出内容的一版走完多出的部分。
+    BOOL (^anchored)(NSData *,NSArray<NSNumber *> *)=^BOOL(NSData *found,NSArray<NSNumber *> *expected){
+        const double *v=found.bytes;if(found.length!=expected.count*sizeof(double))return NO;
+        for(NSUInteger k=0;k<expected.count;k++)if(fabs(v[k]-expected[k].doubleValue)>1e-9)return NO;
+        return YES;
+    };
+    double evenly[]={0,100,18,118,36,136};float twelve[]={12,12,12};
+    Check(anchored(DiffScrollAnchors(evenly,twelve,3,4),@[@0,@100,@18,@118,@36,@136])&&!DiffScrollAnchors(evenly,twelve,0,4).length,@"lines equally far apart in both versions are anchored by their tops alone");
+    // Three lines inserted in the new version between two lines 18pt apart: both versions run together for 13pt
+    // (the line and half of the space under it, less 2pt), the new version then crosses the insertion while the old one moves 4pt.
+    double widened[]={0,0,72,18};
+    Check(anchored(DiffScrollAnchors(widened,twelve,2,4),@[@0,@0,@13,@13,@71,@17,@72,@18]),@"an insertion is crossed while the other version waits in the space between its two lines");
+    double narrowed[]={0,0,18,72};
+    Check(anchored(DiffScrollAnchors(narrowed,twelve,2,4),@[@0,@0,@13,@13,@17,@71,@18,@72]),@"and so is a deletion, the other way round");
+    // The end of a chapter leaves 300pt in one version and 601pt in the other: the first half of the shared space follows the line above, the second half the heading below.
+    double blank[]={0,0,300,601};
+    Check(anchored(DiffScrollAnchors(blank,twelve,2,4),@[@0,@0,@154,@154,@158,@459,@300,@601]),@"unequal empty space is made up in its middle");
+    // Lines that touch leave no space under the line: the 4pt are the last ones before the next line.
+    double tight[]={0,0,72,13},close[]={0,0,40,3};
+    Check(anchored(DiffScrollAnchors(tight,twelve,2,4),@[@0,@0,@9,@9,@72,@13])&&anchored(DiffScrollAnchors(close,twelve,2,4),@[@0,@0,@40,@3])&&anchored(DiffScrollAnchors(widened,NULL,2,4),@[@0,@0,@7,@7,@65,@11,@72,@18]),@"tight lines, lines closer than the 4pt, and pairs without a height are handled");
     Check(sizeof(DiffToken)==24,@"a word takes 24 bytes");
     printf("{\"passed\":%d}\n",Passed);
 }}

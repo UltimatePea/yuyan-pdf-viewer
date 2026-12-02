@@ -8,7 +8,7 @@ A native macOS PDF viewer for papers that are continuously rebuilt with LaTeX. A
 
 [Download the latest release](https://github.com/UltimatePea/yuyan-pdf-viewer/releases/latest).
 
-Unzip `Yuyan-PDF-Viewer-v0.2.12-macos-arm64.zip`, then open `阅卷.app` or move it to Applications.
+Unzip `Yuyan-PDF-Viewer-v0.2.13-macos-arm64.zip`, then open `阅卷.app` or move it to Applications.
 
 - **Apple Silicon (arm64), macOS 26 or newer.** Intel builds are not included.
 - Node/V8 and all non-system dynamic libraries are bundled. No Homebrew or Node installation is required to run the release.
@@ -29,6 +29,7 @@ Unzip `Yuyan-PDF-Viewer-v0.2.12-macos-arm64.zip`, then open `阅卷.app` or move
 - PDF version history, stored on disk, with Previous, Next and Latest navigation and menu items to remove versions.
 - Change highlights between consecutive versions: added words in green, words the next version deletes in red. On by default; **View → Highlight Changes** turns them off.
 - An overview bar along the left edge marks where the changes are in the whole document, and **↑ / ↓** buttons step through them.
+- A side-by-side comparison shows the earlier version on the left and the version being read on the right, with aligned scrolling. **View → Compare Side by Side** (**⌃⌘C**) turns it on.
 - An outline panel on the left lists the PDF's own outline with page numbers; click an entry to go there. **View → Outline** (**⌃⌘S**) hides or shows it.
 - Optional Follow Edits mode and source-to-PDF navigation through a simple CLI.
 
@@ -75,6 +76,19 @@ Each version is compared with its neighbours, word by word. Words **added** sinc
 The bar and the two buttons are hidden while highlights are off.
 
 The comparison is heuristic. It follows the order in which PDFKit extracts text, so text that PDFKit reorders can be marked when its position cannot be confirmed, and so can formulas whose extracted characters change. A passage that you move to another page is marked, unless it begins or ends a page in one of the two versions, where it cannot be told from a page-break move. A word that differs only by a hyphen or by its spacing is not marked. A number that opens or ends a line apart from its text, as in some tables, is treated as a line number, and a line that repeats at the same place at the top or bottom of three or more pages as a header or footer. Where PDFKit glues a margin number to the last word of a line, the highlight leaves out that word's last letter, whose position PDFKit misreports.
+
+## Compare side by side
+
+**View → Compare Side by Side** (**⌃⌘C**) shows two versions in one window: the earlier version on the left and the version you are reading on the right. A line above each pane gives its version number and time. The left pane holds the nearest earlier version whose words differ, which is the version the green highlights are measured against. The menu item needs at least two versions. The setting belongs to the window and is not kept across launches.
+
+- **Aligned scrolling.** The two panes scroll together. A line that both versions have stands at the same height in both panes, measured at a reference line three tenths below the top of the view. Where one version has more text or more empty space, the other pane waits. The difference is made up in the space between lines, so the lines just before and just after a change are level in both panes.
+- **Either pane leads.** Scroll either pane with the trackpad or its scroller, or click in it and use the keyboard, and the other pane follows. Page navigation, search, the outline, jump points and **↑ / ↓** move the right pane; the left pane follows.
+- **Zoom and display mode** apply to both panes. Fit to width fits a page to one pane.
+- **Highlights.** Words that the right version added are green in the right pane. Words that it deleted are red in the left pane, where they still stand; the right pane then shows no red marks. The status bar counts both, such as `+264 −21`.
+- **Stepping through changes.** The overview bar marks a deletion at the place in the right version where the text stood. **↑** and **↓** visit additions and deletions alike. A change that begins with deleted text is shown with that text on the reference line of the left pane.
+- **Versions.** Stepping through versions, a new build and removing a version update both panes: the right pane shows the version you chose and the left pane the nearest earlier one that differs. The first version has nothing to its left.
+
+The alignment uses the lines in which the comparison matched words. Text that the comparison treats as moved has no partner line, so the other pane passes it as it passes inserted text.
 
 ## Outline
 

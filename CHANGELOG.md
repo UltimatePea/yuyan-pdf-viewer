@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.13 — 2026-12-02
+
+- Add **View → Compare Side by Side** (**⌃⌘C**). The window shows two versions at once: the earlier version on the left and the version being read on the right, each under a line that gives its version number and time. The left pane holds the nearest earlier version whose words differ.
+- Scroll the two panes together, aligned by content. A line that both versions have stands at the same height in both panes. Where one version has more text or more empty space, the other pane waits, and the difference is made up in the space between lines, so the lines before and after a change stay level. Either pane can be scrolled and the other follows. Zoom, fit to width and the display mode apply to both panes.
+- In the comparison, show the words that the newer version deleted in red in the left pane and the added words in green in the right pane. The overview bar marks a deletion where the text stood in the newer version, **↑** and **↓** visit additions and deletions alike, and a change that begins with deleted text is shown with that text on the reference line of the left pane.
+- Mark a deleted or an added line as that whole line. When the lines around it ended with the same words, the mark used to cover the end of the line before it and the beginning of the line itself.
+- Keep the document of a removed version for ten seconds. PDFKit analyses visible pages in the background, and it drew pages that had lost their document when a version was removed right after it was shown.
+
 ## v0.2.12 — 2026-12-02
 
 - Recognise text that moved as a whole. A passage pushed past a full page of figures onto a later page, a footnote that follows its reference to the next page, and a table column or a single fragment that PDFKit reads at another point of the same page while it stands in place are no longer marked. Such passages are taken out of both versions and the rest is compared again, so a word that the moved text had lent to a nearby change is marked where it belongs. Text that really moved within a page is still marked, and so is a passage moved from the middle of one page to the middle of another.
