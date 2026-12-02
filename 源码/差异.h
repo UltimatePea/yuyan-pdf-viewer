@@ -5,6 +5,7 @@
 // 文言：较邻版之文，以词为度；页边行号、行末断词、越页之移，皆不为异。
 // 汉语：相邻版本的词级差异。页边行号与页码（只含一个数的行，或行首行尾脱离正文的数）不参与比较；行尾连字符断开的词合并为一词，比较时忽略连字符；
 // 在多页同一位置重复出现的页眉页脚不参与比较；仅因分页而换页的文字不算改动。只使用已验证的文本范围，从不读取 PDFSelection.string。
+// 整段移动（越页，或位置未动而提取次序不同）与字符相同而分词不同的词，见 DiffMoveBlocks 与 DiffRejoin；完整的流程见 DiffAlign。
 // 文言：词记其页、其位、其行之高下。汉语：每个词 24 字节：散列、页、字符范围，以及所在行的上缘（页坐标）和行高（八分之一点）。
 // 行的上下位置用于概览条和逐处跳转，不必再向 PDFKit 询问每个范围的位置。
 // 词表原样存入版本库：改动这个结构、散列或取词规则时，须将 原生桥.m 的 StoreFormat 加一，使旧的缓存作废重取。
@@ -14,6 +15,9 @@ typedef struct {uint64_t key;uint32_t loc;uint16_t page,len;float top;uint16_t t
 enum {DiffIgnored=1,DiffJoined=2,DiffTail=4,DiffHead=8,DiffSkipped=DiffIgnored|DiffJoined};
 static const NSUInteger DiffCells=1<<22,DiffDepth=64,DiffMoveWindow=400,DiffSelectionLimit=20000,DiffBands=3,DiffRepeats=3,DiffAnchors=10,DiffAnchorReach=60,DiffShiftTries=4,DiffPlaceTries=48,DiffBoxBudget=5000;
 static const CGFloat DiffPlaceSlack=1.5,DiffSetGap=30;
+// Blocks: the least words of a run that moved to another page, how far a run may move, how many places are tried for one run,
+// and the comparisons spent looking for runs. Rejoin: the most words of one hunk.
+static const NSUInteger DiffBlockLeast=4,DiffBlockReach=4000,DiffBlockTries=8,DiffBlockBudget=4000000,DiffBlockRounds=3,DiffRejoinMost=64;
 
 static BOOL DiffHyphen(unichar c) {return c=='-'||c==0x2010||c==0x2011||c==0x00AD;}
 static BOOL DiffDigits(NSString *s) {
@@ -33,13 +37,27 @@ static NSString *DiffWord(NSString *raw) {
     NSString *out=k?[NSString stringWithCharacters:buffer length:k]:s;free(buffer);return out;
 }
 
+// 文言：罗马数字之值，非其式则零。汉语：小写或大写罗马数字的值（1 至 3999）；写法不规范的不算。
+static NSUInteger DiffRoman(NSString *word) {
+    static const NSUInteger values[]={1000,900,500,400,100,90,50,40,10,9,5,4,1};static NSString *const marks[]={@"m",@"cm",@"d",@"cd",@"c",@"xc",@"l",@"xl",@"x",@"ix",@"v",@"iv",@"i"};
+    NSString *lower=word.lowercaseString;NSUInteger value=0,at=0;
+    if(!lower.length||lower.length>15||(![lower isEqual:word]&&![word isEqual:word.uppercaseString]))return 0;
+    for(NSUInteger k=0;k<13;k++)while([lower compare:marks[k] options:0 range:NSMakeRange(at,MIN(marks[k].length,lower.length-at))]==NSOrderedSame&&lower.length-at>=marks[k].length){
+        value+=values[k];at+=marks[k].length;if(value>3999)return 0;
+    }
+    if(at!=lower.length)return 0;
+    // Only the canonical spelling: writing the value back gives the same letters.
+    NSMutableString *again=[NSMutableString new];NSUInteger rest=value;
+    for(NSUInteger k=0;k<13;k++)while(rest>=values[k]){[again appendString:marks[k]];rest-=values[k];}
+    return [again isEqual:lower]?value:0;
+}
 // 文言：逐行取词，记其页与位。汉语：在后台随文本行提取一并收集；每个 token 记录页、字符范围和归一化后的散列。
 static NSUInteger DiffDigitRun(NSString *text,NSUInteger loc,NSUInteger len,BOOL trailing) {
     NSUInteger k=0;
     while(k<len){unichar c=[text characterAtIndex:trailing?loc+len-1-k:loc+k];if(c<'0'||c>'9')break;k++;}
     return k;
 }
-typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} DiffLine;
+typedef struct {uint32_t first,lead,tail,page;float x,y;uint8_t hyphen,band;} DiffLine;
 @interface DiffWords : NSObject
 @property NSMutableData *tokens,*lines;
 @property NSMutableArray<NSString *> *words;
@@ -104,12 +122,14 @@ typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} Diff
         t[0].loc+=digits;t[0].len-=digits;t[0].flags|=DiffHead;words[first]=DiffWord([text substringWithRange:NSMakeRange(t[0].loc,t[0].len)]);t[0].key=DiffHash(words[first]);
     }
     BOOL hyphen=t[tail].len>1&&DiffHyphen([text characterAtIndex:t[tail].loc+t[tail].len-1]);
-    DiffLine record={(uint32_t)first,(uint32_t)lead,(uint32_t)tail,(uint32_t)index,(float)NSMinY(box),hyphen,0};
+    DiffLine record={(uint32_t)first,(uint32_t)lead,(uint32_t)tail,(uint32_t)index,(float)NSMinX(box),(float)NSMinY(box),hyphen,0};
     [self.lines appendBytes:&record length:sizeof record];
 }
 // 文言：页首页末之文，屡见于诸页者，页眉页脚也，不较。行末断词，续于次行。
 // 汉语：每页最上、最下各取至多三层文字（同一高度的行算一层）；同样的一层在至少三页的同一位置出现即为页眉页脚，不参与比较。
 // 奇偶页交替的页眉在移动奇数页后会逐页不同，不这样处理就会在其后每一页被标为改动。
+// “同一位置”指这一层的高度与左缘都相同（取整到点）。只看文字不看位置时，“≐” 上方那个被单独提取出来的点只要在三页上恰好成为页首或页末的一层，
+// 就会被当作页眉而忽略；分页一变，换成另一处的点被忽略，原来的点就被标为改动。
 // 随后合并断词：上一正文行以连字符结尾时，与下一正文行的第一个词合为一词；跨页时只有小写开头的片段才算续接。
 - (NSData *)finish {
     if(self.failed)return [NSData data];
@@ -119,15 +139,15 @@ typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} Diff
         for(b=a;b<count&&lines[b].page==lines[a].page;)b++;
         // Top and bottom take turns, so a short page still has a bottom layer.
         for(uint8_t level=1;level<=DiffBands;level++)for(uint8_t side=0;side<2;side++){
-            BOOL any=NO;float edge=0;uint8_t band=side*DiffBands+level;uint64_t key=1469598103934665603ULL;
+            BOOL any=NO;float edge=0,left=FLT_MAX;uint8_t band=side*DiffBands+level;uint64_t key=1469598103934665603ULL;
             for(NSUInteger i=a;i<b;i++)if(!lines[i].band&&(!any||(side?lines[i].y<edge:lines[i].y>edge))){edge=lines[i].y;any=YES;}
             if(!any)break;
             for(NSUInteger i=a;i<b;i++){
                 if(lines[i].band||fabsf(lines[i].y-edge)>3)continue;
-                lines[i].band=band;
+                lines[i].band=band;left=MIN(left,lines[i].x);
                 for(NSUInteger k=lines[i].first+lines[i].lead;k<=lines[i].first+lines[i].tail;k++){key^=t[k].key;key*=1099511628211ULL;}
             }
-            NSString *name=[NSString stringWithFormat:@"%d:%llx",band,key];bands[@(a*8+band)]=name;[seen addObject:name];
+            NSString *name=[NSString stringWithFormat:@"%d:%llx:%ld:%ld",band,key,lroundf(edge),lroundf(left)];bands[@(a*8+band)]=name;[seen addObject:name];
         }
     }
     for(NSUInteger a=0,b;a<count;a=b){
@@ -137,6 +157,22 @@ typedef struct {uint32_t first,lead,tail,page;float y;uint8_t hyphen,band;} Diff
             if(!name||[seen countForObject:name]<DiffRepeats)break;
             for(NSUInteger i=a;i<b;i++)if(lines[i].band==band)for(NSUInteger k=lines[i].first+lines[i].lead;k<=lines[i].first+lines[i].tail;k++)t[k].flags=DiffIgnored;
         }
+    }
+    // 文言：页码以罗马数字者，邻页相续，亦不较。
+    // 汉语：罗马数字页码。页首页末的层里只含一个罗马数字的行，若相邻页的同一高度有与它相差一的罗马数字，就是页码，不参与比较。
+    // 它们在全文中各只出现一次，线性比较会拿来作锚点，把前言各页“钉”在一起：目录增加条目、其后的条目换页时，页内的文字就无法对齐。
+    // 要求邻页相续，是为了不把恰好落在页末的单个变量（x、v、xi）当作页码。
+    NSMutableArray<NSArray<NSNumber *> *> *numerals=[NSMutableArray new];
+    for(NSUInteger i=0;i<count;i++){
+        if(!lines[i].band||lines[i].lead!=lines[i].tail||(t[lines[i].first+lines[i].lead].flags&DiffIgnored))continue;
+        NSUInteger value=DiffRoman(self.words[lines[i].first+lines[i].lead]);
+        if(value)[numerals addObject:@[@(i),@(value)]];
+    }
+    for(NSUInteger x=0;x<numerals.count;x++)for(NSUInteger y=x+1;y<numerals.count;y++){
+        NSUInteger i=numerals[x][0].unsignedIntegerValue,j=numerals[y][0].unsignedIntegerValue;
+        if(lines[j].page>lines[i].page+1)break;
+        if(lines[j].page!=lines[i].page+1||fabsf(lines[j].y-lines[i].y)>1.5f||numerals[y][1].unsignedIntegerValue!=numerals[x][1].unsignedIntegerValue+1)continue;
+        t[lines[i].first+lines[i].lead].flags=DiffIgnored;t[lines[j].first+lines[j].lead].flags=DiffIgnored;
     }
     NSInteger head=-1;NSString *pending=nil;NSUInteger headPage=0;NSCharacterSet *lower=NSCharacterSet.lowercaseLetterCharacterSet;
     for(NSUInteger i=0;i<count;i++){
@@ -245,8 +281,8 @@ static NSUInteger DiffFound(DiffBox box,BOOL inNew,const DiffSide *own,const Dif
 }
 static NSUInteger DiffStands(DiffBox box,BOOL inNew,const DiffSide *own,const DiffSide *other,NSUInteger i) {
     uint64_t key=own->key[i];NSUInteger place=own->to[i],gone=0,come=0,lo=i,hi=i+1;
-    for(NSUInteger k=i>DiffMoveWindow?i-DiffMoveWindow:0;k<MIN(own->count,i+DiffMoveWindow+1);k++)gone+=own->was[k]&&own->key[k]==key;
-    for(NSUInteger k=place>DiffMoveWindow?place-DiffMoveWindow:0;k<MIN(other->count,place+DiffMoveWindow+1);k++)come+=other->was[k]&&other->key[k]==key;
+    for(NSUInteger k=i>DiffMoveWindow?i-DiffMoveWindow:0;k<MIN(own->count,i+DiffMoveWindow+1);k++)gone+=own->was[k]==1&&own->key[k]==key;
+    for(NSUInteger k=place>DiffMoveWindow?place-DiffMoveWindow:0;k<MIN(other->count,place+DiffMoveWindow+1);k++)come+=other->was[k]==1&&other->key[k]==key;
     if(gone!=come)return NSNotFound;
     while(lo>0&&own->page[lo-1]==own->page[i])lo--;
     while(hi<own->count&&own->page[hi]==own->page[i])hi++;
@@ -275,20 +311,28 @@ static NSUInteger DiffStands(DiffBox box,BOOL inNew,const DiffSide *own,const Di
 // 文言：删于此页而增于彼页者，易页也。
 // 汉语：换页规则。一个被删的词若在新版 DiffMoveWindow 个词以内有相同的新增词，并且两者在旧版或新版中分处不同的页，取消这对标记。
 // 随后对仍被标记的词逐一应用原位规则。box 为 nil 时只应用换页规则。
-static void DiffCancelMoves(const uint64_t *a,const uint32_t *pageA,NSUInteger n,const uint64_t *b,const uint32_t *pageB,NSUInteger m,uint8_t *da,uint8_t *db,DiffBox box) {
-    if(!n||!m)return;
-    // Where each word falls in the other version: the word matched with it, or the place of its hunk.
-    uint32_t *toB=calloc(n,sizeof(uint32_t)),*toA=calloc(m,sizeof(uint32_t));NSUInteger i=0,j=0,added=0;
+// Where each word falls in the other version under the linear comparison: the word matched with it, or the place of its hunk.
+// The marks must come straight from that comparison, so that the unmarked words of both sides pair up in order.
+static void DiffMap(NSUInteger n,NSUInteger m,const uint8_t *da,const uint8_t *db,uint32_t *toB,uint32_t *toA) {
+    NSUInteger i=0,j=0;
     while(i<n||j<m){
         if(i<n&&j<m&&!da[i]&&!db[j]){toB[i]=(uint32_t)j;toA[j]=(uint32_t)i;i++;j++;}
         else if(i<n&&da[i]){toB[i]=(uint32_t)MIN(j,m-1);i++;}
-        else if(j<m&&db[j]){toA[j]=(uint32_t)MIN(i,n-1);added++;j++;}
+        else if(j<m&&db[j]){toA[j]=(uint32_t)MIN(i,n-1);j++;}
         else break;
     }
+}
+// toB and toA come from DiffMap. joinedA and joinedB, which may be NULL, flag words that DiffRejoin unmarked after the map was made:
+// they have no partner of their own, so they are neither counted as marked nor used to measure a shift.
+static void DiffCancelMapped(const uint64_t *a,const uint32_t *pageA,NSUInteger n,const uint64_t *b,const uint32_t *pageB,NSUInteger m,uint8_t *da,uint8_t *db,DiffBox box,const uint32_t *toB,const uint32_t *toA,const uint8_t *joinedA,const uint8_t *joinedB) {
+    NSUInteger i,j,added=0;
+    for(j=0;j<m;j++)added+=db[j];
     // Added words by key, each key's words chained in order.
     NSUInteger capacity=16;while(capacity<2*added)capacity<<=1;
     DiffSlot *table=calloc(capacity,sizeof(DiffSlot));uint32_t *next=malloc(m*sizeof(uint32_t));
-    uint8_t *wasDeleted=malloc(n),*wasAdded=malloc(m);memcpy(wasDeleted,da,n);memcpy(wasAdded,db,m);
+    uint8_t *wasDeleted=malloc(n),*wasAdded=malloc(m);
+    for(i=0;i<n;i++)wasDeleted[i]=da[i]?1:joinedA&&joinedA[i]?2:0;
+    for(j=0;j<m;j++)wasAdded[j]=db[j]?1:joinedB&&joinedB[j]?2:0;
     for(j=m;j-->0;){if(!db[j])continue;DiffSlot *slot=DiffFind(table,capacity-1,b[j]);next[j]=slot->countB?slot->indexB:UINT32_MAX;slot->indexB=(uint32_t)j;slot->countB=1;}
     for(i=0;i<n;i++){
         if(!da[i])continue;
@@ -308,7 +352,186 @@ static void DiffCancelMoves(const uint64_t *a,const uint32_t *pageA,NSUInteger n
         for(i=0;i<n;i++)if(da[i]){NSUInteger stands=DiffStands(box,NO,&old,&new,i);if(stands!=NSNotFound){da[i]=0;db[stands]=0;}}
         for(j=0;j<m;j++)if(db[j]){NSUInteger stands=DiffStands(box,YES,&new,&old,j);if(stands!=NSNotFound){db[j]=0;da[stands]=0;}}
     }
-    free(toB);free(toA);free(table);free(next);free(wasDeleted);free(wasAdded);
+    free(table);free(next);free(wasDeleted);free(wasAdded);
+}
+// The two word-by-word rules alone, with their own map; the tests use this.
+__unused static void DiffCancelMoves(const uint64_t *a,const uint32_t *pageA,NSUInteger n,const uint64_t *b,const uint32_t *pageB,NSUInteger m,uint8_t *da,uint8_t *db,DiffBox box) {
+    if(!n||!m)return;
+    uint32_t *toB=calloc(n,sizeof(uint32_t)),*toA=calloc(m,sizeof(uint32_t));
+    DiffMap(n,m,da,db,toB,toA);DiffCancelMapped(a,pageA,n,b,pageB,m,da,db,box,toB,toA,NULL,NULL);
+    free(toB);free(toA);
+}
+
+// 文言：成段而移者，或越页，或位未易而序异，皆非改也。
+// 汉语：整段移动。前面两条规则逐词处理，各有限度：换页规则只看 DiffMoveWindow 个词以内，原位规则只从阅读次序中邻近的词取位移。
+// 一段文字越过一整页的图（数百个词）移到后面的页，脚注随引用移到下一页，或者 PDFKit 把表格的一列从页首挪到页末读出，都超出这些限度。
+// 这里先找出“段”：旧版某处与新版某处连续相同的一串词，相距不超过 DiffBlockReach 个词，线性比较没有把它们配上对
+// （起点两边都被标记；串内每一对至少一边被标记，两端的词须两边都被标记，以免把碰巧相同的邻词卷入）。
+// 两处不在同一页的，至少要 DiffBlockLeast 个词（更短的由换页规则在近处处理），并且这一段须在某个版本里位于一页之首或之末，或自身跨页：
+// 分页造成的移动总是发生在页的边界上（页末的几行移到下页，脚注随引用换页，文字越过图表）。从一页中间挪到另一页中间的，是作者移动了文字，仍算改动。
+// 同一页的不限长短，一个词也可以，但须每一行的位移都落在它上下最近的未改动文字的位移之间，并且横向位置未变，
+// 才是 PDFKit 提取次序不同而位置未动（页面的纵向间距会伸缩，各处位移不尽相同，但自上而下单调变化）；位置真正变了的同页移动仍算改动。
+// 不在页边界上的换页段也按这一条检验：整页内容顺移一页时，次序不同而位置未动的段仍不算改动。
+// 一个起点可有多处同样的词可配，先试最长的，等长的先试近的，至多试 DiffBlockTries 处。
+// 找到的段从两边的词序列中除去，再重新比较其余部分；段内的词不标记。
+typedef NSString *(^DiffText)(BOOL inNew,NSUInteger word);
+static BOOL DiffBlockStands(const uint32_t *pageA,const float *topA,NSUInteger n,const uint32_t *pageB,const float *topB,const uint8_t *da,const uint8_t *movedA,const uint8_t *movedB,const uint32_t *toB,NSUInteger i0,NSUInteger j0,NSUInteger length,NSUInteger seed,DiffBox box) {
+    if(!box)return NO;
+    uint32_t here=pageA[i0+seed],there=pageB[j0+seed];NSUInteger lo=i0+seed,hi=i0+seed+1,sample=NSNotFound,reference=NSNotFound;
+    while(lo>0&&pageA[lo-1]==here)lo--;
+    while(hi<n&&pageA[hi]==here)hi++;
+    float lastOld=NAN,lastNew=NAN,nearest=FLT_MAX;
+    for(NSUInteger k=0;k<length;k++){
+        if(pageA[i0+k]!=here||pageB[j0+k]!=there)continue;
+        float was=topA[i0+k],now=topB[j0+k];
+        if(was==lastOld&&now==lastNew)continue;
+        lastOld=was;lastNew=now;
+        // The nearest unchanged lines above and below on this page; a line at the same height counts as both.
+        BOOL above=NO,below=NO;float aboveGap=0,belowGap=0,aboveShift=0,belowShift=0;NSUInteger aboveWord=0,belowWord=0;
+        for(NSUInteger w=lo;w<hi;w++){
+            if(da[w]||movedA[w])continue;
+            NSUInteger v=toB[w];if(pageB[v]!=there||movedB[v])continue;
+            float gap=topA[w]-was,shift=topB[v]-topA[w];
+            if(gap>=-.5f&&(!above||gap<aboveGap)){above=YES;aboveGap=gap;aboveShift=shift;aboveWord=w;}
+            if(gap<=.5f&&(!below||-gap<belowGap)){below=YES;belowGap=-gap;belowShift=shift;belowWord=w;}
+        }
+        if(!above&&!below)return NO;
+        float low=above&&below?MIN(aboveShift,belowShift):above?aboveShift:belowShift,high=above&&below?MAX(aboveShift,belowShift):low;
+        if(now-was<low-DiffPlaceSlack||now-was>high+DiffPlaceSlack)return NO;
+        BOOL upper=above&&(!below||aboveGap<=belowGap);float gap=upper?aboveGap:belowGap;
+        if(gap<nearest){nearest=gap;reference=upper?aboveWord:belowWord;sample=k;}
+    }
+    if(sample==NSNotFound)return NO;
+    NSRect was=box(NO,i0+sample),now=box(YES,j0+sample),before=box(NO,reference),after=box(YES,toB[reference]);
+    if(NSIsEmptyRect(was)||NSIsEmptyRect(now)||NSIsEmptyRect(before)||NSIsEmptyRect(after))return NO;
+    return fabs((NSMinX(now)-NSMinX(was))-(NSMinX(after)-NSMinX(before)))<=DiffPlaceSlack;
+}
+// Whether a run begins or ends its page or crosses a page break. Words of blocks already found do not count as text beside it.
+static BOOL DiffBlockAtEdge(const uint32_t *page,const uint8_t *moved,NSUInteger count,NSUInteger start,NSUInteger length) {
+    if(page[start]!=page[start+length-1])return YES;
+    NSUInteger before=start,after=start+length;
+    while(before>0&&moved[before-1])before--;
+    while(after<count&&moved[after])after++;
+    return !before||page[before-1]!=page[start]||after==count||page[after]!=page[start];
+}
+// Marks the words of the moved blocks in movedA and movedB; returns how many blocks it found.
+static NSUInteger DiffMoveBlocks(const uint64_t *a,const uint32_t *pageA,const float *topA,NSUInteger n,const uint64_t *b,const uint32_t *pageB,const float *topB,NSUInteger m,const uint8_t *da,const uint8_t *db,uint8_t *movedA,uint8_t *movedB,DiffBox box) {
+    if(!n||!m)return 0;
+    uint32_t *toB=calloc(n,sizeof(uint32_t)),*toA=calloc(m,sizeof(uint32_t));NSUInteger i,j,added=0,found=0,budget=DiffBlockBudget;
+    DiffMap(n,m,da,db,toB,toA);free(toA);
+    for(j=0;j<m;j++)added+=db[j];
+    if(!added){free(toB);return 0;}
+    NSUInteger capacity=16;while(capacity<2*added)capacity<<=1;
+    DiffSlot *table=calloc(capacity,sizeof(DiffSlot));uint32_t *next=malloc(m*sizeof(uint32_t));
+    for(j=m;j-->0;){if(!db[j])continue;DiffSlot *slot=DiffFind(table,capacity-1,b[j]);next[j]=slot->countB?slot->indexB:UINT32_MAX;slot->indexB=(uint32_t)j;slot->countB=1;}
+    for(i=0;i<n&&budget;i++){
+        if(!da[i]||movedA[i])continue;
+        DiffSlot *slot=DiffFind(table,capacity-1,a[i]);if(!slot->countB)continue;
+        NSUInteger at=toB[i],kept=0;struct {NSUInteger place,left,length;} tries[DiffBlockTries];
+        while(slot->indexB!=UINT32_MAX&&slot->indexB+DiffBlockReach<at)slot->indexB=next[slot->indexB];
+        for(uint32_t candidate=slot->indexB;candidate!=UINT32_MAX&&candidate<=at+DiffBlockReach&&budget;candidate=next[candidate]){
+            budget--;if(movedB[candidate])continue;
+            NSUInteger left=0,right=0;
+            while(left<i&&left<candidate&&budget&&a[i-left-1]==b[candidate-left-1]&&!movedA[i-left-1]&&!movedB[candidate-left-1]&&(da[i-left-1]||db[candidate-left-1])){left++;budget--;}
+            while(i+right+1<n&&candidate+right+1<m&&budget&&a[i+right+1]==b[candidate+right+1]&&!movedA[i+right+1]&&!movedB[candidate+right+1]&&(da[i+right+1]||db[candidate+right+1])){right++;budget--;}
+            while(left&&!(da[i-left]&&db[candidate-left]))left--;
+            while(right&&!(da[i+right]&&db[candidate+right]))right--;
+            NSUInteger length=left+1+right,slotAt=kept;long long far=llabs((long long)candidate-(long long)at);
+            if(pageA[i]!=pageB[candidate]&&length<DiffBlockLeast)continue;
+            while(slotAt>0&&(tries[slotAt-1].length<length||(tries[slotAt-1].length==length&&llabs((long long)tries[slotAt-1].place-(long long)at)>far)))slotAt--;
+            if(slotAt>=DiffBlockTries)continue;
+            for(NSUInteger x=MIN(kept,DiffBlockTries-1);x>slotAt;x--)tries[x]=tries[x-1];
+            tries[slotAt].place=candidate;tries[slotAt].left=left;tries[slotAt].length=length;if(kept<DiffBlockTries)kept++;
+        }
+        for(NSUInteger x=0;x<kept;x++){
+            NSUInteger i0=i-tries[x].left,j0=tries[x].place-tries[x].left,length=tries[x].length;
+            BOOL paged=pageA[i]!=pageB[tries[x].place]&&(DiffBlockAtEdge(pageA,movedA,n,i0,length)||DiffBlockAtEdge(pageB,movedB,m,j0,length));
+            if(!paged&&!DiffBlockStands(pageA,topA,n,pageB,topB,da,movedA,movedB,toB,i0,j0,length,tries[x].left,box))continue;
+            memset(movedA+i0,1,length);memset(movedB+j0,1,length);found++;i=i0+length-1;break;
+        }
+    }
+    free(toB);free(table);free(next);return found;
+}
+// 文言：字同而断异者，非改也。
+// 汉语：字符相同而分词不同的不算改动。一个没有空格的长串在行末被拆成两段而没有连字符（“(IMIT” 与 “)(PROJ)”），或者 PDFKit 在两个版本里
+// 对空格的判断不同，线性比较就在同一处一边记删除、一边记新增。逐处把两边的词连成字符串比较：自首尾两端，
+// 凡字符相同、且两边都恰好在词的边界上结束的部分，取消标记。text 给出一个词归一化后的字符（含行末断词续接的部分）。
+static void DiffRejoin(NSUInteger n,NSUInteger m,uint8_t *da,uint8_t *db,DiffText text) {
+    NSUInteger i=0,j=0;
+    while(i<n||j<m){
+        if(i<n&&j<m&&!da[i]&&!db[j]){i++;j++;continue;}
+        NSUInteger i0=i,j0=j;
+        while(i<n&&da[i])i++;
+        while(j<m&&db[j])j++;
+        if(i==i0&&j==j0)break;
+        NSUInteger gone=i-i0,come=j-j0;
+        if(!gone||!come||gone+come>DiffRejoinMost)continue;
+        NSMutableString *was=[NSMutableString new],*now=[NSMutableString new];NSUInteger endsA[DiffRejoinMost],endsB[DiffRejoinMost];BOOL known=YES;
+        for(NSUInteger k=0;k<gone&&known;k++){NSString *word=text(NO,i0+k);if(!word.length)known=NO;else {[was appendString:word];endsA[k]=was.length;}}
+        for(NSUInteger k=0;k<come&&known;k++){NSString *word=text(YES,j0+k);if(!word.length)known=NO;else {[now appendString:word];endsB[k]=now.length;}}
+        if(!known)continue;
+        NSUInteger least=MIN(was.length,now.length),head=0,x=0,y=0,headA=0,headB=0;
+        while(head<least&&[was characterAtIndex:head]==[now characterAtIndex:head])head++;
+        while(x<gone&&y<come&&MIN(endsA[x],endsB[y])<=head){
+            if(endsA[x]==endsB[y]){x++;y++;headA=x;headB=y;}
+            else if(endsA[x]<endsB[y])x++;
+            else y++;
+        }
+        // From the end, among the words left.
+        NSUInteger base=headA?endsA[headA-1]:0,tail=0,tailA=gone,tailB=come;least-=base;
+        while(tail<least&&[was characterAtIndex:was.length-1-tail]==[now characterAtIndex:now.length-1-tail])tail++;
+        for(NSInteger p=(NSInteger)gone-1,q=(NSInteger)come-1;p>=(NSInteger)headA&&q>=(NSInteger)headB;){
+            NSUInteger fromA=was.length-(p?endsA[p-1]:0),fromB=now.length-(q?endsB[q-1]:0);
+            if(MIN(fromA,fromB)>tail)break;
+            if(fromA==fromB){tailA=p;tailB=q;p--;q--;}
+            else if(fromA<fromB)p--;
+            else q--;
+        }
+        for(NSUInteger k=0;k<gone;k++)if(k<headA||k>=tailA)da[i0+k]=0;
+        for(NSUInteger k=0;k<come;k++)if(k<headB||k>=tailB)db[j0+k]=0;
+    }
+}
+// 文言：先较其序，次去成段之移，次合断异之词，终察零散之移。
+// 汉语：完整的比较：线性比较；找出整段移动并除去，重新比较其余部分（至多 DiffBlockRounds 轮）；合并分词不同的词；最后逐词应用换页与原位规则。
+// da、db 给出每个词最终是否标记。box、text 以完整序列中的词序号取位置与字符，可为 nil。
+static void DiffAlign(const uint64_t *a,const uint32_t *pageA,const float *topA,NSUInteger n,const uint64_t *b,const uint32_t *pageB,const float *topB,NSUInteger m,uint8_t *da,uint8_t *db,DiffBox box,DiffText text) {
+    DiffKeys(a,n,b,m,da,db);
+    if(!n||!m)return;
+    // The working copy leaves out the blocks found so far; fromA and fromB give each of its words' place in the full sequences.
+    uint64_t *ka=malloc(n*sizeof(uint64_t)),*kb=malloc(m*sizeof(uint64_t));uint32_t *pa=malloc(n*sizeof(uint32_t)),*pb=malloc(m*sizeof(uint32_t)),*fromA=malloc(n*sizeof(uint32_t)),*fromB=malloc(m*sizeof(uint32_t));
+    float *ta=malloc(n*sizeof(float)),*tb=malloc(m*sizeof(float));uint8_t *xa=malloc(n),*xb=malloc(m),*movedA=malloc(n),*movedB=malloc(m);NSUInteger na=n,nb=m;
+    memcpy(ka,a,n*sizeof(uint64_t));memcpy(kb,b,m*sizeof(uint64_t));memcpy(pa,pageA,n*sizeof(uint32_t));memcpy(pb,pageB,m*sizeof(uint32_t));
+    memcpy(ta,topA,n*sizeof(float));memcpy(tb,topB,m*sizeof(float));memcpy(xa,da,n);memcpy(xb,db,m);
+    for(NSUInteger k=0;k<n;k++)fromA[k]=(uint32_t)k;
+    for(NSUInteger k=0;k<m;k++)fromB[k]=(uint32_t)k;
+    DiffBox placed=box?^NSRect(BOOL inNew,NSUInteger word){return box(inNew,(inNew?fromB:fromA)[word]);}:nil;
+    DiffText worded=text?^NSString *(BOOL inNew,NSUInteger word){return text(inNew,(inNew?fromB:fromA)[word]);}:nil;
+    for(NSUInteger round=0;round<DiffBlockRounds&&na&&nb;round++){
+        memset(movedA,0,na);memset(movedB,0,nb);
+        if(!DiffMoveBlocks(ka,pa,ta,na,kb,pb,tb,nb,xa,xb,movedA,movedB,placed))break;
+        NSUInteger kept=0;
+        for(NSUInteger k=0;k<na;k++)if(!movedA[k]){ka[kept]=ka[k];pa[kept]=pa[k];ta[kept]=ta[k];fromA[kept]=fromA[k];kept++;}
+        na=kept;kept=0;
+        for(NSUInteger k=0;k<nb;k++)if(!movedB[k]){kb[kept]=kb[k];pb[kept]=pb[k];tb[kept]=tb[k];fromB[kept]=fromB[k];kept++;}
+        nb=kept;
+        DiffKeys(ka,na,kb,nb,xa,xb);
+    }
+    if(na&&nb){
+        // The pairing is fixed before words are rejoined: a word split in two on one side would shift every pair after it.
+        uint32_t *toB=calloc(na,sizeof(uint32_t)),*toA=calloc(nb,sizeof(uint32_t));
+        DiffMap(na,nb,xa,xb,toB,toA);memset(movedA,0,na);memset(movedB,0,nb);
+        if(worded){
+            memcpy(movedA,xa,na);memcpy(movedB,xb,nb);DiffRejoin(na,nb,xa,xb,worded);
+            for(NSUInteger k=0;k<na;k++)movedA[k]=movedA[k]&&!xa[k];
+            for(NSUInteger k=0;k<nb;k++)movedB[k]=movedB[k]&&!xb[k];
+        }
+        DiffCancelMapped(ka,pa,na,kb,pb,nb,xa,xb,placed,toB,toA,movedA,movedB);
+        free(toB);free(toA);
+    }
+    memset(da,0,n);memset(db,0,m);
+    for(NSUInteger k=0;k<na;k++)da[fromA[k]]=xa[k];
+    for(NSUInteger k=0;k<nb;k++)db[fromB[k]]=xb[k];
+    free(ka);free(kb);free(pa);free(pb);free(fromA);free(fromB);free(ta);free(tb);free(xa);free(xb);free(movedA);free(movedB);
 }
 
 // 文言：合两版之词，定其增删。汉语：返回两个版本各自按 token 标记的改动，以及改动的词数。
@@ -323,13 +546,12 @@ static NSData *DiffFlags(NSData *tokens,const uint32_t *token,NSUInteger count,c
     return out;
 }
 static NSDictionary *DiffCompute(NSData *oldTokens,NSData *newTokens,PDFDocument *oldDocument,PDFDocument *newDocument) {
-    NSData *sides[2]={oldTokens,newTokens};uint64_t *keys[2];uint32_t *token[2],*page[2];NSUInteger count[2]={0,0};uint8_t *changed[2];
+    NSData *sides[2]={oldTokens,newTokens};uint64_t *keys[2];uint32_t *token[2],*page[2];float *top[2];NSUInteger count[2]={0,0};uint8_t *changed[2];
     for(int s=0;s<2;s++){
         const DiffToken *t=sides[s].bytes;NSUInteger n=sides[s].length/sizeof(DiffToken);
-        keys[s]=malloc((n+1)*sizeof(uint64_t));token[s]=malloc((n+1)*sizeof(uint32_t));page[s]=malloc((n+1)*sizeof(uint32_t));changed[s]=calloc(n+1,1);
-        for(NSUInteger i=0;i<n;i++)if(!(t[i].flags&DiffSkipped)){keys[s][count[s]]=t[i].key;token[s][count[s]]=(uint32_t)i;page[s][count[s]]=t[i].page;count[s]++;}
+        keys[s]=malloc((n+1)*sizeof(uint64_t));token[s]=malloc((n+1)*sizeof(uint32_t));page[s]=malloc((n+1)*sizeof(uint32_t));top[s]=malloc((n+1)*sizeof(float));changed[s]=calloc(n+1,1);
+        for(NSUInteger i=0;i<n;i++)if(!(t[i].flags&DiffSkipped)){keys[s][count[s]]=t[i].key;token[s][count[s]]=(uint32_t)i;page[s][count[s]]=t[i].page;top[s][count[s]]=t[i].top;count[s]++;}
     }
-    DiffKeys(keys[0],count[0],keys[1],count[1],changed[0],changed[1]);
     const uint32_t *oldToken=token[0],*newToken=token[1];
     // 文言：取词之位，限其次数。汉语：词的位置取自 PDFKit，每次比较至多取 DiffBoxBudget 个，用尽后其余的词保持标记。
     // 与粘连行号相邻的那个字符位置不可靠，不计入。
@@ -346,10 +568,26 @@ static NSDictionary *DiffCompute(NSData *oldTokens,NSData *newTokens,PDFDocument
         }
         boxes[name]=[NSValue valueWithRect:rect];return rect;
     }:nil;
-    DiffCancelMoves(keys[0],page[0],count[0],keys[1],page[1],count[1],changed[0],changed[1],box);
+    // 文言：取词之字。汉语：一个词归一化后的字符，连同行末断词续接到它的各段；每页的文本只取一次。
+    NSMutableDictionary<NSNumber *,NSString *> *texts=[NSMutableDictionary new];
+    DiffText text=oldDocument&&newDocument?^NSString *(BOOL inNew,NSUInteger word){
+        NSData *tokens=inNew?newTokens:oldTokens;const DiffToken *t=tokens.bytes;NSUInteger total=tokens.length/sizeof(DiffToken);PDFDocument *document=inNew?newDocument:oldDocument;
+        NSMutableString *out=[NSMutableString new];
+        for(NSUInteger k=(inNew?newToken:oldToken)[word],first=k;k<total;k++){
+            if(k>first&&!(t[k].flags&DiffSkipped))break;
+            if(k>first&&!(t[k].flags&DiffJoined))continue;
+            if(t[k].page>=document.pageCount)return nil;
+            NSNumber *name=@(2*(NSUInteger)t[k].page+(inNew?1:0));NSString *all=texts[name];
+            if(!all){all=[document pageAtIndex:t[k].page].string?:@"";texts[name]=all;}
+            if(t[k].loc>all.length||t[k].len>all.length-t[k].loc)return nil;
+            [out appendString:DiffWord([all substringWithRange:NSMakeRange(t[k].loc,t[k].len)])];
+        }
+        return out;
+    }:nil;
+    DiffAlign(keys[0],page[0],top[0],count[0],keys[1],page[1],top[1],count[1],changed[0],changed[1],box,text);
     NSUInteger deleted=0,added=0;
     NSData *oldFlags=DiffFlags(oldTokens,token[0],count[0],changed[0],&deleted),*newFlags=DiffFlags(newTokens,token[1],count[1],changed[1],&added);
-    for(int s=0;s<2;s++){free(keys[s]);free(token[s]);free(page[s]);free(changed[s]);}
+    for(int s=0;s<2;s++){free(keys[s]);free(token[s]);free(page[s]);free(top[s]);free(changed[s]);}
     return @{@"old":oldFlags,@"new":newFlags,@"deleted":@(deleted),@"added":@(added)};
 }
 // 文言：相连之词合为一段而染之。汉语：同页且相邻的改动词合并为一个范围；被忽略的行号会断开范围，不被染色。

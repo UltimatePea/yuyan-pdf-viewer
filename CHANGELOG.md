@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.12 — 2026-12-02
+
+- Recognise text that moved as a whole. A passage pushed past a full page of figures onto a later page, a footnote that follows its reference to the next page, and a table column or a single fragment that PDFKit reads at another point of the same page while it stands in place are no longer marked. Such passages are taken out of both versions and the rest is compared again, so a word that the moved text had lent to a nearby change is marked where it belongs. Text that really moved within a page is still marked, and so is a passage moved from the middle of one page to the middle of another.
+- Do not mark words whose characters are the same but are split differently: a long unspaced string broken at a line end without a hyphen, or words that PDFKit separates in one version and joins in the other.
+- Treat a line as a running header or footer only when it repeats at the same place, not merely with the same text. The dot of “≐”, which PDFKit reports as a line of its own, no longer counts as a header when it happens to top three pages.
+- Ignore roman page numbers that run on from page to page. They used to pin the pages of the front matter together, so that contents entries moving to the next page were marked.
+- Rebuild the cached word lists of stored versions once more, the first time each version is shown or compared.
+
 ## v0.2.11 — 2026-12-02
 
 - Fix a change mark that appeared where nothing had changed, at the top of a page on which a display that begins with ↦ continues from the previous page. PDFKit lets such a line start on the last character of the line before it. At the top of a page that line is a margin line number, so the number's last digit was read as a word of the display and was marked whenever an edit elsewhere shifted the numbering.

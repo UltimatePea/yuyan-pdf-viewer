@@ -23,6 +23,12 @@ const shifted=layout([sheet([body[0],'Brand new line appears',...body.slice(1,4)
 const third=path.join(root,'headers.pdf'),titles=['Alpha','Beta','Gamma','Delta','Epsilon','Zeta'];
 const leaf=(text,index)=>sheet([text+' paragraph opens page','then '+text+' closes it'],{header:index%2?'Author Names Here':'Paper Title Here',footer:'Conference footer line',first:1+2*index,number:index+1});
 const alternating=layout(titles.map(leaf)),inserted=layout(['Alpha','Entirely fresh',...titles.slice(1)].map(leaf));
+// 文言：段越图页而移，词断于行末而无连字符，皆不为异。汉语：一段文字越过一整页的图（450 个词，超出逐词规则的范围）移到后一页；
+// 一个没有空格的长串在行末拆成两段、没有连字符，重编译后又合在一行。
+const fourth=path.join(root,'figure.pdf'),rows=Array.from({length:30},(_,i)=>[72,730-i*18,6,`Rule ${i} premise alpha${i} beta${i} gamma${i} delta${i} epsilon${i} zeta${i} eta${i} theta${i} iota${i} kappa${i} lambda${i} mu${i} nu${i}`]);
+const lead=['First opening line of the chapter','Second line keeps the same words','Third line stays where it was','Fourth line is also unchanged','Fifth line ends the first part'],passage=['Moved passage begins with these words','and it ends with these other words'];
+const figured=layout([sheet([...lead,...passage],{number:1}),[...rows,[300,40,10,'2']],sheet(['Then we show each of the rules (IMIT',')(PROJ)(FFD) strictly decreases the order','Last line of the closing page'],{first:40,number:3})]);
+const pushed=layout([sheet([lead[0],'Brand new sentence stands here',...lead.slice(1)],{number:1}),[...rows,[300,40,10,'2']],sheet([...passage,'Then we show each of the rules (IMIT)(PROJ)(FFD)','strictly decreases the order','Last line of the closing page'],{first:40,number:3})]);
 let api,checks=0;const state=()=>api('inspect'),versions=()=>api('inspectVersions'),diff=()=>api('inspectDiff');
 const texts=list=>list.map(item=>item.text.replace(/\s+/g,' ').trim());
 function check(value,message){assert.ok(value,message+' '+JSON.stringify(diff()));checks++;console.log('PASS '+message);}
@@ -79,6 +85,12 @@ function* scenario(){
  same(texts(call('inspectDiff').added),['Entirely fresh paragraph opens page','then Entirely fresh closes it'],'after an inserted page, alternating running headers and footers are not marked');
  call('historyStep',[-1]);yield* wait(()=>call('inspect').versionIndex===0,'headers previous');
  check(!call('inspectDiff').deleted.length,'the shifted pages of the older version have no deletions');
+ fs.writeFileSync(fourth,figured);call('open',[fourth]);yield* wait(()=>call('inspect').pages===3&&call('inspect').versionCount===1,'figure page');
+ fs.writeFileSync(fourth,pushed);yield* wait(()=>call('inspect').versionCount===2&&call('inspect').versionIndex===1,'pushed passage');
+ same(texts(call('inspectDiff').added),['Brand new sentence stands here'],'a passage pushed past a full page of figure text onto the page after it is not an addition');
+ check(call('inspectDiff').addedWords===5&&call('inspect').status.includes(' · +5 ·'),'nor is a long word that was split at a line end and is whole again');
+ call('historyStep',[-1]);yield* wait(()=>call('inspect').versionIndex===0,'figure previous');
+ check(!call('inspectDiff').deleted.length&&!call('inspectDiff').deletedWords,'the older version shows no deletions for the moved passage or the split word');
  const ui=call('inspectUI');check(!ui.active&&!ui.visible&&!ui.canBecomeKey&&!ui.canBecomeMain,'change highlight tests remain hidden and cannot take focus');
  api('quit');console.log(JSON.stringify({passed:checks,directory:root}));
 }

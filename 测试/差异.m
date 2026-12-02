@@ -85,6 +85,43 @@ static NSString *Marked(NSArray<NSString *> *pages,NSData *tokens,NSData *flags)
     for(NSUInteger i=0;i<flags.length;i++)if(f[i])[out addObject:[Plain(pages[t[i].page]) substringWithRange:NSMakeRange(t[i].loc,t[i].len)]];
     return [out componentsJoinedByString:@" "];
 }
+// 文言：置词于页与行，以验完整之较。汉语：带页和位置的词，用于检验完整的比较流程 DiffAlign；同一行的词 y 相同，行的上缘取 y+12，每个词宽 40pt。
+typedef struct {uint64_t key;uint32_t page;CGFloat x,y;} Laid;
+static void Align(const Laid *was,NSUInteger n,const Laid *now,NSUInteger m,BOOL boxes,NSArray<NSString *> *textA,NSArray<NSString *> *textB,uint8_t *da,uint8_t *db){
+    uint64_t *a=malloc((n+1)*8),*b=malloc((m+1)*8);uint32_t *pa=malloc((n+1)*4),*pb=malloc((m+1)*4);float *ta=malloc((n+1)*4),*tb=malloc((m+1)*4);
+    for(NSUInteger i=0;i<n;i++){a[i]=was[i].key;pa[i]=was[i].page;ta[i]=(float)was[i].y+12;}
+    for(NSUInteger j=0;j<m;j++){b[j]=now[j].key;pb[j]=now[j].page;tb[j]=(float)now[j].y+12;}
+    DiffBox box=boxes?^NSRect(BOOL inNew,NSUInteger word){const Laid *w=(inNew?now:was)+word;return NSMakeRect(w->x,w->y,40,12);}:nil;
+    DiffText text=textA?^NSString *(BOOL inNew,NSUInteger word){return (inNew?textB:textA)[word];}:nil;
+    DiffAlign(a,pa,ta,n,b,pb,tb,m,da,db,box,text);
+    free(a);free(b);free(pa);free(pb);free(ta);free(tb);
+}
+// Words given as text, all on one line; the marked words of each side come back joined by spaces.
+static NSString *Reworded(NSArray<NSString *> *was,NSArray<NSString *> *now,BOOL withText){
+    Laid *a=malloc((was.count+1)*sizeof(Laid)),*b=malloc((now.count+1)*sizeof(Laid));uint8_t *da=calloc(was.count+1,1),*db=calloc(now.count+1,1);
+    for(NSUInteger i=0;i<was.count;i++)a[i]=(Laid){DiffHash(was[i]),0,50+40*i,500};
+    for(NSUInteger j=0;j<now.count;j++)b[j]=(Laid){DiffHash(now[j]),0,50+40*j,500};
+    Align(a,was.count,b,now.count,NO,withText?was:nil,withText?now:nil,da,db);
+    NSMutableArray *gone=[NSMutableArray new],*come=[NSMutableArray new];
+    for(NSUInteger i=0;i<was.count;i++)if(da[i])[gone addObject:was[i]];
+    for(NSUInteger j=0;j<now.count;j++)if(db[j])[come addObject:now[j]];
+    free(a);free(b);free(da);free(db);
+    return [NSString stringWithFormat:@"%@|%@",[gone componentsJoinedByString:@" "],[come componentsJoinedByString:@" "]];
+}
+// Pages as lines with their left edge and height on the page, @[text, x, y]; each is one line as PDFKit reports it.
+static NSData *TokensAt(NSArray<NSArray<NSArray *> *> *pages){
+    TestWords *words=[TestWords new];PDFDocument *document=[PDFDocument new];PDFPage *page=[PDFPage new];
+    [pages enumerateObjectsUsingBlock:^(NSArray<NSArray *> *lines,NSUInteger index,BOOL *stop){
+        NSMutableString *text=[NSMutableString new];NSMutableArray<NSValue *> *ranges=[NSMutableArray new];
+        for(NSArray *line in lines){[ranges addObject:[NSValue valueWithRange:NSMakeRange(text.length,[line[0] length]+1)]];[text appendFormat:@"%@\n",line[0]];}
+        words.text=text;words.margin=[NSIndexSet new];
+        [lines enumerateObjectsUsingBlock:^(NSArray *line,NSUInteger k,BOOL *end){
+            TestLine *one=[[TestLine alloc]initWithDocument:document];one.range=ranges[k].rangeValue;
+            [words addLine:one page:page index:index text:text box:NSMakeRect([line[1] doubleValue],[line[2] doubleValue],200,12)];
+        }];
+    }];
+    return [words finish];
+}
 int main(void){@autoreleasepool{
     uint64_t one[]={1,2,3,4,5},inserted[]={1,2,9,3,4,5},removed[]={1,2,4,5},replaced[]={1,2,8,9,4,5};uint8_t da[8],db[8];
     DiffKeys(one,5,one,5,da,db);Check(!Count(da,5)&&!Count(db,5),@"identical sequences have no changes");
@@ -240,6 +277,107 @@ int main(void){@autoreleasepool{
     Check(shared.length/sizeof(DiffToken)==6&&read[0].flags==DiffIgnored&&read[1].loc==5&&read[1].len==1&&!read[1].flags,@"characters shared by two lines are read once, with the earlier line");
     NSRange apart[]={NSMakeRange(10,6),NSMakeRange(0,10)};
     Check(TokensIn(@"one two) \nthree\n",[NSIndexSet new],[NSIndexSet new],apart,2).length/sizeof(DiffToken)==3,@"lines reported out of order are all read");
+    // 文言：成段而移。汉语：整段移动。页末的一段越过一整页的图移到其后一页的页首：图比 DiffMoveWindow 长，逐词的换页规则够不着。
+    {
+    Laid *was=malloc(6000*sizeof(Laid)),*now=malloc(6000*sizeof(Laid));uint8_t *wa=malloc(6000),*wb=malloc(6000);
+    NSUInteger (^passage)(NSUInteger,NSUInteger)=^NSUInteger(NSUInteger moved,NSUInteger figure){
+        NSUInteger n=0,m=0;
+        for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){1000+k,0,50,700};now[m++]=(Laid){1000+k,0,50,700};}
+        for(NSUInteger k=0;k<moved;k++)was[n++]=(Laid){2000+k,0,50,100};
+        for(NSUInteger k=0;k<figure;k++){was[n++]=(Laid){10000+k,1,50,400};now[m++]=(Laid){10000+k,1,50,400};}
+        for(NSUInteger k=0;k<moved;k++)now[m++]=(Laid){2000+k,2,50,700};
+        for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){3000+k,2,50,500};now[m++]=(Laid){3000+k,2,50,480};}
+        Align(was,n,now,m,NO,nil,nil,wa,wb);return Count(wa,n)*1000+Count(wb,m);
+    };
+    Check(passage(30,600)==0,@"a passage moved to another page past a long figure is not a change");
+    Check(passage(30,300)==0,@"nor is one moved past a short figure");
+    Check(passage(3,600)==3003,@"three words moved that far stay marked");
+    Check(passage(30,4500)==30030,@"a passage moved further than a block may move stays marked");
+    // The author moves a passage from the middle of one page to the middle of another: it touches no page break in either version.
+    NSUInteger n=0,m=0;
+    for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){1000+k,0,50,700};now[m++]=(Laid){1000+k,0,50,700};}
+    for(NSUInteger k=0;k<30;k++)was[n++]=(Laid){2000+k,0,50,500};
+    for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){4000+k,0,50,300};now[m++]=(Laid){4000+k,0,50,300};}
+    for(NSUInteger k=0;k<600;k++){was[n++]=(Laid){10000+k,1,50,400};now[m++]=(Laid){10000+k,1,50,400};}
+    for(NSUInteger k=0;k<25;k++){was[n++]=(Laid){3000+k,2,50,700};now[m++]=(Laid){3000+k,2,50,700};}
+    for(NSUInteger k=0;k<30;k++)now[m++]=(Laid){2000+k,2,50,500};
+    for(NSUInteger k=0;k<25;k++){was[n++]=(Laid){3100+k,2,50,300};now[m++]=(Laid){3100+k,2,50,300};}
+    Align(was,n,now,m,NO,nil,nil,wa,wb);
+    Check(Count(wa,n)==30&&Count(wb,m)==30,@"a passage moved from the middle of one page to the middle of another stays marked");
+    // A footnote moves to the next page. One of its common words had been matched with the same word in text added before it.
+    n=m=0;uint64_t note[]={2001,77,2002,2003,77,2004,2005,2006},fresh[]={4001,77,4002};
+    for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){1000+k,0,50,700};now[m++]=(Laid){1000+k,0,50,700};}
+    for(NSUInteger k=0;k<8;k++)was[n++]=(Laid){note[k],0,50,60};
+    for(NSUInteger k=0;k<3;k++)now[m++]=(Laid){fresh[k],0,50,60};
+    for(NSUInteger k=0;k<600;k++){was[n++]=(Laid){10000+k,1,50,400};now[m++]=(Laid){10000+k,1,50,400};}
+    for(NSUInteger k=0;k<8;k++)now[m++]=(Laid){note[k],1,50,60};
+    Align(was,n,now,m,NO,nil,nil,wa,wb);
+    Check(!Count(wa,n)&&Count(wb,m)==3&&wb[50]&&wb[51]&&wb[52],@"a moved footnote is recognised whole, and the word it lent to added text is marked there again");
+    // After the moved block the new version adds a word that happens to equal the word that followed the block before.
+    n=m=0;
+    for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){1000+k,0,50,700};now[m++]=(Laid){1000+k,0,50,700};}
+    for(NSUInteger k=0;k<6;k++)was[n++]=(Laid){2000+k,0,50,100};
+    was[n++]=(Laid){88,1,50,700};now[m++]=(Laid){88,1,50,700};
+    for(NSUInteger k=0;k<600;k++){was[n++]=(Laid){10000+k,1,50,400};now[m++]=(Laid){10000+k,1,50,400};}
+    for(NSUInteger k=0;k<6;k++)now[m++]=(Laid){2000+k,2,50,700};
+    now[m++]=(Laid){88,2,50,680};
+    for(NSUInteger k=0;k<50;k++){was[n++]=(Laid){3000+k,2,50,500};now[m++]=(Laid){3000+k,2,50,480};}
+    Align(was,n,now,m,NO,nil,nil,wa,wb);
+    Check(!Count(wa,n)&&Count(wb,m)==1&&wb[657]&&!wb[50],@"a word that only happens to follow the moved block is not drawn into it");
+    // 文言：位未易而序异之列。汉语：同一页上，PDFKit 把表格右边的一列从页首挪到页末读出。页面下移且纵向间距伸缩：各行位移自上而下由 −28 渐变到 −31.6。
+    NSUInteger (^column)(CGFloat,CGFloat,BOOL)=^NSUInteger(CGFloat lower,CGFloat aside,BOOL boxes){
+        NSUInteger n=0,m=0;
+        for(NSUInteger row=3;row<8;row++)for(NSUInteger k=0;k<3;k++)was[n++]=(Laid){500+row*10+k,0,300+50*k,700-20.0*row};
+        for(NSUInteger row=0;row<10;row++)for(NSUInteger k=0;k<5;k++){was[n++]=(Laid){100+row*10+k,0,50+45*k,700-20.0*row};now[m++]=(Laid){100+row*10+k,0,50+45*k,700-20.0*row-28-.4*row};}
+        for(NSUInteger row=3;row<8;row++)for(NSUInteger k=0;k<3;k++)now[m++]=(Laid){500+row*10+k,0,300+50*k+aside,700-20.0*row-28-.4*row-lower};
+        Align(was,n,now,m,boxes,nil,nil,wa,wb);return Count(wa,n)*1000+Count(wb,m);
+    };
+    Check(column(0,0,YES)==0,@"a column read in another order that stands in place is not a change");
+    Check(column(40,0,YES)==15015,@"a column that really moved down its page stays marked");
+    Check(column(0,60,YES)==15015,@"a column that moved sideways stays marked");
+    Check(column(0,0,NO)==15015,@"without positions a block on the same page stays marked");
+    // Two section numbers that PDFKit read first on the page in one version and beside their titles in the other, 500 words later.
+    n=m=0;was[n++]=(Laid){9001,0,20,220};was[n++]=(Laid){9002,0,20,200};
+    for(NSUInteger row=0;row<27;row++){
+        if(row>=24&&row<26)now[m++]=(Laid){9001+row-24,0,20,700-20.0*row-10};
+        for(NSUInteger k=0;k<20;k++){was[n++]=(Laid){100+row*20+k,0,50+25*k,700-20.0*row};now[m++]=(Laid){100+row*20+k,0,50+25*k,700-20.0*row-10};}
+    }
+    Align(was,n,now,m,YES,nil,nil,wa,wb);
+    Check(!Count(wa,n)&&!Count(wb,m),@"single words read far apart but standing in place are not changes");
+    Align(was,n,now,m,NO,nil,nil,wa,wb);
+    Check(Count(wa,n)==2&&Count(wb,m)==2,@"and stay marked when their positions are unknown");
+    free(was);free(now);free(wa);free(wb);
+    }
+    // 文言：字同而断异。汉语：字符相同而分词不同：行末拆开而没有连字符的长串，或 PDFKit 对空格的判断不同。
+    Check([Reworded(@[@"the",@"rules",@"(IMIT",@")(PROJ)(FFD)",@"strictly"],@[@"the",@"rules",@"(IMIT)(PROJ)(FFD)",@"strictly"],YES) isEqual:@"|"],@"a word split at a line end without a hyphen equals the whole word");
+    Check([Reworded(@[@"the",@"rules",@"(IMIT",@")(PROJ)(FFD)",@"strictly"],@[@"the",@"rules",@"(IMIT)(PROJ)(FFD)",@"strictly"],NO) isEqual:@"(IMIT )(PROJ)(FFD)|(IMIT)(PROJ)(FFD)"],@"which needs the characters of the words");
+    Check([Reworded(@[@"of",@"Ao",@".",@"For"],@[@"of",@"Ao.",@"For"],YES) isEqual:@"|"]&&[Reworded(@[@"type",@"Ais",@"the"],@[@"type",@"A",@"is",@"the"],YES) isEqual:@"|"],@"words that PDFKit separates in one version and joins in the other are equal");
+    Check([Reworded(@[@"x",@"throughalatermodality",@"y"],@[@"x",@"through",@"a",@"later",@"modality",@"y"],YES) isEqual:@"|"],@"a sentence reported without its spaces equals its words");
+    Check([Reworded(@[@"rules",@"(IMIT",@")(PROJ)",@"prunes",@"a"],@[@"rules",@"(IMIT)(PROJ)",@"applies",@"a"],YES) isEqual:@"prunes|applies"],@"a change beside a split word stays marked");
+    Check([Reworded(@[@"a",@"changed",@"xy",@"z"],@[@"a",@"other",@"x",@"y",@"z"],YES) isEqual:@"changed|other"],@"equal characters at the end of a changed passage are not marked");
+    Check([Reworded(@[@"a",@"foo",@"bar",@"z"],@[@"a",@"foobaz",@"z"],YES) isEqual:@"foo bar|foobaz"],@"different characters stay marked");
+    // 文言：页眉必同其位。汉语：页眉页脚须在同一位置重复。三页的页首各有一个孤立的点（“≐” 上方的点），高度相同而左右不同，不是页眉。
+    NSArray *(^dotted)(NSArray<NSNumber *> *)=^NSArray *(NSArray<NSNumber *> *lefts){
+        NSMutableArray *pages=[NSMutableArray new];
+        for(NSUInteger k=0;k<lefts.count;k++)[pages addObject:@[@[@"DRAFT",@500,@750],@[@".",lefts[k],@720],@[[NSString stringWithFormat:@"opening words of page %lu",k],@72,@700],@[[NSString stringWithFormat:@"middle words of page %lu",k],@72,@400],@[[NSString stringWithFormat:@"closing words of page %lu",k],@72,@100]]];
+        return pages;
+    };
+    NSData *scatteredTokens=TokensAt(dotted(@[@100,@200,@300])),*stackedTokens=TokensAt(dotted(@[@200,@200,@200]));const DiffToken *scattered=scatteredTokens.bytes,*stacked=stackedTokens.bytes;
+    // Each page has 17 words: the header, the dot and three lines of five.
+    Check(scattered[0].flags==DiffIgnored&&scattered[17].flags==DiffIgnored&&!scattered[1].flags&&!scattered[18].flags&&!scattered[35].flags,@"a dot at the top of three pages at different places is not a running header");
+    Check(stacked[1].flags==DiffIgnored&&stacked[18].flags==DiffIgnored&&stacked[35].flags==DiffIgnored&&!stacked[2].flags,@"a top line repeated at the same place on three pages still is");
+    // 文言：罗马数字之页码。汉语：相邻页相续的罗马数字页码不参与比较；孤立的、不相续的或高度不同的不算页码。
+    NSArray *(^numbered)(NSArray<NSString *> *,NSArray<NSNumber *> *)=^NSArray *(NSArray<NSString *> *feet,NSArray<NSNumber *> *heights){
+        NSMutableArray *pages=[NSMutableArray new];
+        for(NSUInteger k=0;k<feet.count;k++)[pages addObject:@[@[[NSString stringWithFormat:@"first line of page %lu",k],@72,@700],@[[NSString stringWithFormat:@"second line of page %lu",k],@72,@400],@[feet[k],@300,heights[k]]]];
+        return pages;
+    };
+    NSData *romanTokens=TokensAt(numbered(@[@"iii",@"iv",@"v"],@[@40,@40,@40]));const DiffToken *roman=romanTokens.bytes;
+    Check(roman[10].flags==DiffIgnored&&roman[21].flags==DiffIgnored&&roman[32].flags==DiffIgnored&&!roman[9].flags,@"roman page numbers that run on from page to page are not compared");
+    NSData *loneTokens=TokensAt(numbered(@[@"x",@"words",@"v"],@[@40,@40,@40])),*skippingTokens=TokensAt(numbered(@[@"iii",@"v",@"viii"],@[@40,@40,@40])),*unevenTokens=TokensAt(numbered(@[@"iii",@"iv",@"v"],@[@40,@60,@80]));
+    const DiffToken *lone=loneTokens.bytes,*skipping=skippingTokens.bytes,*uneven=unevenTokens.bytes;
+    Check(!lone[10].flags&&!lone[32].flags&&!skipping[10].flags&&!skipping[21].flags&&!uneven[10].flags&&!uneven[21].flags,@"a lone letter, numerals that do not run on, and numerals at different heights are compared");
+    Check(DiffRoman(@"iv")==4&&DiffRoman(@"IX")==9&&DiffRoman(@"xiv")==14&&DiffRoman(@"mcmxc")==1990&&!DiffRoman(@"iiii")&&!DiffRoman(@"did")&&!DiffRoman(@"Iv")&&!DiffRoman(@"vx")&&!DiffRoman(@""),@"only properly written roman numerals have a value");
     Check(sizeof(DiffToken)==24,@"a word takes 24 bytes");
     printf("{\"passed\":%d}\n",Passed);
 }}
